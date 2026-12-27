@@ -161,6 +161,11 @@ impl OpenAiSttTake {
 
 impl Take for OpenAiSttTake {
     fn on_lull(&self) -> bool { false }
+    fn command_endpoint(&self) -> kalino_voice::endpoint::EndpointConfig {
+        use kalino_voice::endpoint::{EndpointConfig, THETA};
+        // A hesitation must not trigger a second HTTP transcription request.
+        EndpointConfig::open_mic(6, THETA, 9)
+    }
     fn due(&self) -> bool { false }
     fn add(&self, pcm: &[u8]) {
         let mut buffer = self.pcm.lock().unwrap_or_else(|e| e.into_inner());

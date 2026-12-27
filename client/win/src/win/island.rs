@@ -9,6 +9,7 @@
 //!   (`contains_point` never matches transparent stage pixels), Ctrl click-through, and fullscreen hiding.
 
 pub mod d2d;
+mod d2d_glass;
 pub mod gdi;
 pub mod surface;
 
@@ -30,6 +31,7 @@ use self::gdi::GdiSurface;
 use self::surface::{dirty_rect_for_capsule, put_dirty, IslandSurface, RenderContext};
 use super::input::MARK;
 use super::screen::{monitor_scale, scale, Dib};
+use super::ui::less_motion;
 use crate::bubble::BubbleFrame;
 use crate::hand::{Outcome, Taps};
 use crate::island::approval::{ApprovalCard, ApprovalOutcome, ApprovalTracker};
@@ -102,6 +104,8 @@ pub struct IslandSnapshot {
     pub reply: Option<BubbleFrame>,
     pub reply_needs_fast_timer: bool,
     pub approval: Option<ApprovalCard>,
+    pub skin: crate::settings::UiSkin,
+    pub glass_ocean: bool,
     pub hub: Option<HubSnapshot>,
 }
 
@@ -357,8 +361,9 @@ pub fn contains_point(px: i32, py: i32) -> bool {
     let t = sh.cap_top.load(Ordering::Relaxed);
     let r = sh.cap_right.load(Ordering::Relaxed);
     let b = sh.cap_bottom.load(Ordering::Relaxed);
-    crate::island::capsule_contains((px-l) as f64, (py-t) as f64, (r-l) as f64, (b-t) as f64,
-        sh.margin.load(Ordering::Relaxed) as f64 / crate::island::tokens::DORMANT_WAKE_MARGIN)
+    crate::island::capsule_contains_for_skin((px-l) as f64, (py-t) as f64, (r-l) as f64, (b-t) as f64,
+        sh.margin.load(Ordering::Relaxed) as f64 / crate::island::tokens::DORMANT_WAKE_MARGIN,
+        crate::settings::active_skin())
 }
 
 /// Screen pixel `(center_x, bottom_y)` of the current capsule so the Quick Text Input bar
@@ -464,19 +469,6 @@ thread_local! {
 
 fn k(v: f64, s: f64) -> i32 {
     (v * s).round() as i32
-}
-
-fn less_motion() -> bool {
-    let mut moves = TRUE;
-    let read = unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some(&mut moves as *mut _ as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    read.is_ok() && !moves.as_bool()
 }
 
 fn work_area_for_monitor(monitor: HMONITOR, s: f64) -> WorkArea {
@@ -1086,9 +1078,10 @@ fn render_frame() {
         st.dirty = false;
 
         let dt = if st.animating { (now - st.last_tick).clamp(0.001, 0.05) } else { MIN_FRAME_INTERVAL };
+        let phase_dt = (now - st.last_tick).clamp(0.001, 0.08);
         st.last_tick = now;
         st.last_present = now;
-        st.phase = (st.phase + dt) % (std::f64::consts::TAU * 64.0);
+        st.phase = (st.phase + phase_dt) % (std::f64::consts::TAU * 64.0);
 
         // Sync Ctrl click-through state
         st.dormant.ctrl_held = ctrl_held;
@@ -1190,7 +1183,7 @@ fn render_frame() {
             }
         }
         let poll = !hide_for_fs && !super::ui::hook_active() &&
-            (st.hub_open || ctrl_held || st.stage.contains_screen_pixel(px, py, s, true, false));
+            (st.hub_open || ctrl_held || st.stage.contains_screen_pixel_for_skin(px, py, s, true, false, snap.skin));
         if st.input_timer != poll {
             st.input_timer = poll;
             unsafe {
@@ -1370,9 +1363,13 @@ fn render_frame() {
             if st.hub_snap.refresh_from(hub) && matches!(st.pressed, UpgradedHit::Hub(HubHit::Model(_))) {
                 st.pressed = UpgradedHit::None;
             }
+            st.hub_snap.skin = snap.skin;
+            st.hub_snap.glass_ocean = snap.glass_ocean;
         } else {
             st.hub_snap.listening = snap.listening;
             st.hub_snap.always = snap.always;
+            st.hub_snap.skin = snap.skin;
+            st.hub_snap.glass_ocean = snap.glass_ocean;
         }
 
         let (_, (_, fade_in_a)) = st.crossfade.layers();
@@ -1480,6 +1477,13 @@ fn render_frame() {
             if !reduced && matches!(st.mode, IslandMode::Idle { connected: true }
                 | IslandMode::AlwaysListening { connected: true }) {
                 push_wake(0.20);
+            }
+            if !reduced
+                && snap.skin == crate::settings::UiSkin::LiquidGlass
+                && snap.glass_ocean
+                && !st.mode.is_dormant()
+            {
+                push_wake(0.05);
             }
             if let Some(until) = snap.line_until {
                 push_wake(until - now);
@@ -1693,41 +1697,91 @@ mod tests {
         let mut snap = HubSnapshot::default();
         snap.asr_backend = crate::settings::AsrBackend::Qwen3Torch;
         snap.hotkeys.listen_alt = "2x Right Shift".into();
-        for (mode, page) in [
-            (IslandMode::Idle { connected: true }, HubPage::Main),
-            (IslandMode::Dormant { connected: true, always: true }, HubPage::Main),
-            (IslandMode::Listening { text: "测试 Edge".into(), connected: true, loudness: 0.8, elapsed_secs: 1.0 }, HubPage::Main),
-            (IslandMode::Thinking { text: "Thinking".into(), meta: ThinkingMeta { effort: "medium".into(), fast: true, step: 2 } }, HubPage::Main),
-            (IslandMode::Working { text: "已暂停".into(), acting: false, step: 2 }, HubPage::Main),
-            (IslandMode::Working { text: "Done".into(), acting: false, step: 0 }, HubPage::Main),
-            (IslandMode::Working { text: "执行中".into(), acting: true, step: 2 }, HubPage::Main),
-            (IslandMode::AlwaysListening { connected: true }, HubPage::Main),
-            (IslandMode::Approving { card: ApprovalCard {
-                id: "test".into(), kind: crate::island::approval::ApprovalKind::Delete,
-                why: "Confirm".into(), preview: "{}".into(), target: "test".into(), shown_at: 0.0,
-            }, armed: true, hold_progress: 0.5 }, HubPage::Main),
-            (IslandMode::Replying { status: "Done".into(), preview_lines: vec!["text".into()],
-                all_lines: vec!["text".into()], full_text: "text".into(), alpha: 1.0,
-                final_progress: Some(0.5), expanded: false, scroll_y: 0.0, copied: false, show_stop: false }, HubPage::Main),
-            (IslandMode::Hub, HubPage::Main),
-            (IslandMode::Hub, HubPage::More),
-            (IslandMode::Hub, HubPage::Models),
-        ] {
-            snap.nav.page = page;
-            let mut ctx = RenderContext {
-                dirty: None, mode: &mode, hub_snap: &snap,
-                stage: StageGeometry::compute(None, mode_target_size(&mode), wa), scale: 1.0, phase: 0.0,
-                wave_bars: [0.8; crate::island::spring::WAVE_BARS], caption_stable: "测试 ", caption_live: "Edge",
+        snap.interaction_mode = crate::settings::InteractionModeSetting::Guide;
+        snap.single_window_locked = true;
+        snap.diagnostics_summary = "麦克风正常 · UIA 就绪 · 多屏 1 块 · 隐私打码已开".into();
+        snap.last_receipt = crate::island::hub::ReceiptSummary::from_value(&serde_json::json!({
+            "state": "LocalDone",
+            "planner_calls": 0,
+            "write_attempts": 0,
+        }));
+        snap.bg_jobs = crate::island::hub::BgJobsSummary::from_value(&serde_json::json!([
+            {"id": "job-1", "status": "running", "title": "后台摘要"}
+        ]));
+        for skin in crate::settings::UiSkin::ALL {
+            snap.skin = skin;
+            for (mode, page) in [
+                (IslandMode::Idle { connected: true }, HubPage::Main),
+                (IslandMode::Dormant { connected: true, always: true }, HubPage::Main),
+                (IslandMode::Listening { text: "测试 Edge".into(), connected: true, loudness: 0.8, elapsed_secs: 1.0 }, HubPage::Main),
+                (IslandMode::Thinking { text: "Thinking".into(), meta: ThinkingMeta { effort: "medium".into(), fast: true, step: 2 } }, HubPage::Main),
+                (IslandMode::Working { text: "已暂停".into(), acting: false, step: 2 }, HubPage::Main),
+                (IslandMode::Working { text: "Done".into(), acting: false, step: 0 }, HubPage::Main),
+                (IslandMode::Working { text: "执行中".into(), acting: true, step: 2 }, HubPage::Main),
+                (IslandMode::AlwaysListening { connected: true }, HubPage::Main),
+                (IslandMode::Approving { card: ApprovalCard {
+                    id: "test".into(), kind: crate::island::approval::ApprovalKind::Delete,
+                    why: "Confirm".into(), preview: "{}".into(), target: "test".into(), shown_at: 0.0,
+                }, armed: true, hold_progress: 0.5 }, HubPage::Main),
+                (IslandMode::Replying { status: "Done".into(), preview_lines: vec!["text".into()],
+                    all_lines: vec!["text".into()], full_text: "text".into(), alpha: 1.0,
+                    final_progress: Some(0.5), expanded: false, scroll_y: 0.0, copied: false, show_stop: false }, HubPage::Main),
+                (IslandMode::Hub, HubPage::Main),
+                (IslandMode::Hub, HubPage::More),
+                (IslandMode::Hub, HubPage::Models),
+            ] {
+                snap.nav.page = page;
+                let mut ctx = RenderContext {
+                    dirty: None, mode: &mode, hub_snap: &snap,
+                    stage: StageGeometry::compute(None, mode_target_size(&mode), wa), scale: 1.0, phase: 0.0,
+                    wave_bars: [0.8; crate::island::spring::WAVE_BARS], caption_stable: "测试 ", caption_live: "Edge",
+                    hovered: UpgradedHit::None, pressed: UpgradedHit::None, master_alpha: 1.0,
+                    hover_hint: false, text_fade_in: 1.0, reduced_motion: false,
+                };
+                for _ in 0..3 { d2d.paint(&dib, &ctx).unwrap(); }
+                let hub_hovers: [UpgradedHit; 5] = [
+                    UpgradedHit::None,
+                    UpgradedHit::Hub(HubHit::InteractionMode(crate::settings::InteractionModeSetting::Guide)),
+                    UpgradedHit::Hub(HubHit::MouseGuard(crate::motion::MouseGuard::Coexist)),
+                    UpgradedHit::Hub(HubHit::TogglePrivacyBlackout),
+                    UpgradedHit::Hub(HubHit::ToggleGlassOcean),
+                ];
+                ALLOCS.set(Some(0));
+                for i in 1..=5 {
+                    ctx.phase = i as f64 / 120.0;
+                    if matches!(mode, IslandMode::Hub) {
+                        ctx.hovered = hub_hovers[i % hub_hovers.len()];
+                    }
+                    d2d.paint(&dib, &ctx).unwrap();
+                }
+                assert_eq!(ALLOCS.replace(None), Some(0), "skin {skin:?}, {mode:?}, page {page:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn glass_scroll_reuses_labels_and_geometry() {
+        let _com = ComApartment(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+        let mut d2d = D2dSurface::new().unwrap();
+        let dib = Dib::new(STAGE_WIDTH as i32, STAGE_HEIGHT as i32).unwrap();
+        let mut snap = HubSnapshot::default();
+        snap.skin = crate::settings::UiSkin::LiquidGlass;
+        snap.nav.page = HubPage::More;
+        snap.asr_backend = crate::settings::AsrBackend::Qwen3Torch;
+        let wa = WorkArea { left: 0.0, top: 0.0, width: 1920.0, height: 1080.0 };
+        let stage = StageGeometry::compute(None, mode_target_size(&IslandMode::Hub), wa);
+        // Warm both ends of the viewport before measuring the scroll frames.
+        for (i, scroll) in [0.0, 50.0, 12.0, 24.0, 0.0].into_iter().enumerate() {
+            snap.nav.scroll = scroll;
+            let ctx = RenderContext {
+                dirty: None, mode: &IslandMode::Hub, hub_snap: &snap, stage, scale: 1.0, phase: 0.0,
+                wave_bars: [0.0; crate::island::spring::WAVE_BARS], caption_stable: "", caption_live: "",
                 hovered: UpgradedHit::None, pressed: UpgradedHit::None, master_alpha: 1.0,
                 hover_hint: false, text_fade_in: 1.0, reduced_motion: false,
             };
-            for _ in 0..3 { d2d.paint(&dib, &ctx).unwrap(); }
-            ALLOCS.set(Some(0));
-            for i in 1..=4 {
-                ctx.phase = i as f64 / 120.0;
-                d2d.paint(&dib, &ctx).unwrap();
-            }
-            assert_eq!(ALLOCS.replace(None), Some(0), "{mode:?}, page {page:?}");
+            if i >= 2 { ALLOCS.set(Some(0)); }
+            d2d.paint(&dib, &ctx).unwrap();
+            if i >= 2 { assert_eq!(ALLOCS.replace(None), Some(0), "scroll {scroll}"); }
         }
     }
 
@@ -2086,6 +2140,8 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 if let Some(st) = c.borrow_mut().as_mut() {
                     st.tracking_leave = false;
                     let was_inside = st.pointer_inside_capsule;
+                    let had_hover = st.hovered != UpgradedHit::None;
+                    let had_press = st.pressed != UpgradedHit::None;
                     st.pointer_inside_capsule = false;
                     st.hovered = UpgradedHit::None;
                     st.approval.cancel_press();
@@ -2093,7 +2149,9 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     if was_inside && !st.reply_expanded && matches!(st.mode, IslandMode::Replying { .. }) {
                         reply_unpause = true;
                     }
-                    st.dirty = true;
+                    if was_inside || had_hover || had_press {
+                        st.dirty = true;
+                    }
                 }
             });
             if !shared().dragging.load(Ordering::Acquire) {
@@ -2108,13 +2166,21 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_MOUSEWHEEL => {
             let delta = ((w.0 >> 16) as i16) as f64 / 120.0;
+            let (sx, sy) = lparam_point(l);
             STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     if matches!(st.mode, IslandMode::Hub) && st.hub_snap.nav.page != HubPage::Main {
                         let (width, height) = st.spring.value();
                         let layout = SettingsLayout::compute(width, height, &st.hub_snap);
                         st.hub_snap.nav.scroll = (layout.offset - delta * 40.0).clamp(0.0, layout.max_scroll);
-                        st.hovered = UpgradedHit::None;
+                        let mut pt = POINT { x: sx, y: sy };
+                        st.hovered = if unsafe { ScreenToClient(h, &mut pt) }.as_bool() {
+                            let (cx, cy) = stage_client_to_capsule_dp(st, pt.x, pt.y);
+                            let cap_size = (st.stage.capsule_local.w, st.stage.capsule_local.h);
+                            hit_test_mode(cx, cy, cap_size.0, cap_size.1, &st.mode, &st.hub_snap)
+                        } else {
+                            UpgradedHit::None
+                        };
                         st.pressed = UpgradedHit::None;
                         st.dirty = true;
                         return;
@@ -2400,9 +2466,10 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                         if matches!(
                             hub_hit,
                             HubHit::QuickInput
+                                | HubHit::EditInstructions
                                 | HubHit::Hotkey(_)
                                 | HubHit::HotkeyAlt(_)
-                                | HubHit::ConfigureCustomStt
+                                | HubHit::AsrBackend(crate::settings::AsrBackend::CustomApi)
                                 | HubHit::Quit
                                 | HubHit::ToggleIsland
                         ) {

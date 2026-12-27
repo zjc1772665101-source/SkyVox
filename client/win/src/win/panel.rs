@@ -22,6 +22,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_LINES: u32 = WM_APP + 20;
+const TIMER_OCEAN: usize = 2;
+const OCEAN_TICK_MS: u32 = 66;
 const BUTTON: f64 = 36.0;           // logical width of the [≡] and [×] hit regions
 const STEP: f64 = 48.0;             // logical units a notch of the wheel scrolls
 
@@ -36,14 +38,37 @@ struct Panel {
     asks: OnceLock<Asks>,
     place: Mutex<Option<Place>>,     // where the user put it; None: where it opens
     back: Mutex<i32>,                // pixels scrolled back from the end
+    ocean: Mutex<crate::island::ocean::OceanEngine>,
     hwnd: AtomicIsize,
     aside: AtomicBool,
 }
 
 fn panel() -> &'static Panel {
     static P: OnceLock<Panel> = OnceLock::new();
-    P.get_or_init(|| Panel { talk: Mutex::new(Conversation::default()), asks: OnceLock::new(), place: Mutex::new(None),
-                             back: Mutex::new(0), hwnd: AtomicIsize::new(0), aside: AtomicBool::new(false) })
+    P.get_or_init(|| Panel {
+        talk: Mutex::new(Conversation::default()),
+        asks: OnceLock::new(),
+        place: Mutex::new(None),
+        back: Mutex::new(0),
+        ocean: Mutex::new(crate::island::ocean::OceanEngine::new(0x51A4_2B90)),
+        hwnd: AtomicIsize::new(0),
+        aside: AtomicBool::new(false),
+    })
+}
+
+fn ocean_should_animate() -> bool {
+    crate::settings::active_skin() == crate::settings::UiSkin::LiquidGlass
+        && crate::settings::glass_ocean_enabled()
+}
+
+fn sync_ocean_timer(h: HWND, visible: bool) {
+    unsafe {
+        if visible && ocean_should_animate() {
+            let _ = SetTimer(Some(h), TIMER_OCEAN, OCEAN_TICK_MS, None);
+        } else {
+            let _ = KillTimer(Some(h), TIMER_OCEAN);
+        }
+    }
 }
 
 fn hwnd() -> Option<HWND> {
@@ -76,9 +101,11 @@ pub fn show(on: bool) {
     unsafe {
         if on {
             *panel().back.lock().unwrap() = 0;
-            render(h);
+            render(h, 0.0);
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            sync_ocean_timer(h, true);
         } else {
+            sync_ocean_timer(h, false);
             let _ = ShowWindow(h, SW_HIDE);
         }
     }
@@ -165,7 +192,7 @@ fn settle(h: HWND) {
     unsafe {
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), s.left, s.top, s.width, s.height, SWP_NOACTIVATE);
     }
-    render(h);
+    render(h, 0.0);
 }
 
 /// The user put the panel at `place` (None: back where it opens).
@@ -203,13 +230,37 @@ pub fn create(place: Option<Place>, asks: Asks) {
     }
 }
 
+/// Triggers a repaint of the conversation panel when visible (e.g. on live skin switch).
+pub fn refresh() {
+    if let Some(h) = hwnd() {
+        let vis = unsafe { IsWindowVisible(h).as_bool() };
+        sync_ocean_timer(h, vis);
+        if vis {
+            render(h, 0.0);
+        }
+    }
+}
+
 /// The panel drawn anew; on the agent's thread.
-fn render(h: HWND) {
+fn render(h: HWND, ocean_dt: f64) {
     let s = now(h);
     let Ok(d) = Dib::new(s.width, s.height) else { return };
     {
+        let sc = scale();
+        let skin = crate::settings::active_skin();
+        let ocean_on = skin == crate::settings::UiSkin::LiquidGlass
+            && crate::settings::glass_ocean_enabled();
         let (talk, mut back) = (panel().talk.lock().unwrap(), panel().back.lock().unwrap());
-        *back = Chat::new(&Gdi, scale()).draw(d.pixels(), s.width, s.height, &talk.lines, *back);
+        let chat = Chat::with_skin_ocean(&Gdi, sc, skin, ocean_on);
+        if ocean_on {
+            let mut eng = panel().ocean.lock().unwrap();
+            let lw = s.width as f64 / sc.max(0.5);
+            let lh = s.height as f64 / sc.max(0.5);
+            eng.prepare_dt(lw, lh, ocean_dt);
+            *back = chat.draw_with_ocean(d.pixels(), s.width, s.height, &talk.lines, *back, Some(&mut eng));
+        } else {
+            *back = chat.draw(d.pixels(), s.width, s.height, &talk.lines, *back);
+        }
     }
     put(h, &d, (s.left, s.top));
 }
@@ -236,14 +287,23 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
     match msg {
         WM_LINES | WM_SIZE => {
             if unsafe { IsWindowVisible(h).as_bool() } {
-                render(h);
+                render(h, 0.0);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == TIMER_OCEAN => {
+            let vis = unsafe { IsWindowVisible(h).as_bool() };
+            if vis && ocean_should_animate() {
+                render(h, OCEAN_TICK_MS as f64 / 1000.0);
+            } else {
+                sync_ocean_timer(h, false);
             }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let notches = ((w.0 >> 16) as i16) as f64 / 120.0;
             *panel().back.lock().unwrap() += (notches * k(STEP) as f64) as i32;
-            render(h);
+            render(h, 0.0);
             LRESULT(0)
         }
         WM_NCHITTEST => {

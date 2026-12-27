@@ -20,6 +20,26 @@ pub use kalino_agent_core::wire::Json;
 
 pub const PROTOCOL_VERSION: &str = "0.1";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionMode {
+    #[default]
+    Command,
+    Dictation,
+    Guide,
+}
+
+/// Local evidence about an action. Existing protocol messages retain their wire shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionResultState {
+    NotSent,
+    AcceptedPending,
+    Verified,
+    Failed,
+    Unknown,
+}
+
 // ------------------------------------------------------------------ numbers
 
 /// A number as Python holds one: an int or a float, written back the way it came (10 stays 10, 10.0 stays 10.0),
@@ -302,10 +322,12 @@ pub struct Observation {
     /// the focused window only
     pub elements: Vec<Element>,
     pub screen: Screen,
-    /// file holding the screen picture this observation saw, "" for none
-    #[serde(default)]
+    /// File path, or a process-local data URL omitted from trace/wire serialization.
+    #[serde(default, skip_serializing_if = "memory_image")]
     pub image: String,
 }
+
+pub fn memory_image(image: &str) -> bool { image.starts_with("data:image/") }
 
 /// Steps whose keys reach whatever window is in front: they go only with the window they are for in front (the
 /// runtime's held_from, and the agent itself right before it presses them, told that window in the action it is sent).

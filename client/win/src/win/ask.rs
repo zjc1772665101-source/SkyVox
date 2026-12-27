@@ -20,6 +20,7 @@ use crate::island::tokens::{
 };
 use crate::lang;
 use crate::model_menu::Question;
+use crate::settings::{active_skin, UiSkin};
 use std::cell::RefCell;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -37,6 +38,7 @@ const FIELD: i32 = 10;
 const IDOK_: i32 = 1;
 const IDCANCEL_: i32 = 2;
 const IDRESET_: i32 = 3;
+const IDPAUSE_: i32 = 4;
 const CAPTURE_BOX: i32 = 20;
 const CAPTURE_STATUS: i32 = 21;
 /// Win32 static control styles (`winuser.h`).
@@ -53,6 +55,33 @@ const EDGE: COLORREF = from_rgb(BG_OBSIDIAN_CARD);
 const RAISED: COLORREF = from_rgb(BG_OBSIDIAN_RAISED);
 const DWM_BORDER: COLORREF = from_rgb(ACCENT_NEBULA_DEEP);
 const INK: COLORREF = from_rgb(TEXT_PRIMARY);
+
+const GLASS_SURFACE: COLORREF = rgb(8, 13, 20);
+const GLASS_EDGE: COLORREF = rgb(20, 27, 35);
+const GLASS_RAISED: COLORREF = rgb(34, 41, 56);
+const GLASS_BORDER: COLORREF = COLORREF(0xFFFF_FFFE);
+const GLASS_PRIMARY_FILL: COLORREF = rgb(47, 67, 82);
+const GLASS_PRIMARY_PRESSED: COLORREF = rgb(35, 53, 67);
+const GLASS_ON_PRIMARY: COLORREF = rgb(248, 251, 255);
+
+fn dialog_heading(raw: &str) -> String {
+    let name = crate::island::ascii::rebrand(raw);
+    match active_skin() {
+        UiSkin::Ascii => format!("// {name}"),
+        UiSkin::LiquidGlass => name,
+    }
+}
+
+unsafe fn stroke_round_rect(dc: HDC, r: RECT, rad_dp: f64, color: COLORREF) {
+    let saved = SaveDC(dc);
+    let dia = (rad_dp * 2.0 * scale().max(1.0)).round() as i32;
+    let pen = CreatePen(PS_SOLID, (1.0 * scale().max(1.0)).round().max(1.0) as i32, color);
+    let _ = SelectObject(dc, pen.into());
+    let _ = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, dia, dia);
+    let _ = RestoreDC(dc, saved);
+    let _ = DeleteObject(pen.into());
+}
 
 unsafe fn draw_particle_border(
     dc: HDC,
@@ -85,13 +114,14 @@ unsafe fn draw_particle_border(
 }
 
 fn dark_frame(hwnd: HWND) {
+    let is_glass = active_skin() == UiSkin::LiquidGlass;
     unsafe {
         super::ui::apply_window_icon(hwnd);
         for (attr, value) in [
             (DWMWA_USE_IMMERSIVE_DARK_MODE, 1u32),
             (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32),
-            (DWMWA_BORDER_COLOR, DWM_BORDER.0),
-            (DWMWA_CAPTION_COLOR, SURFACE.0),
+            (DWMWA_BORDER_COLOR, if is_glass { GLASS_BORDER.0 } else { DWM_BORDER.0 }),
+            (DWMWA_CAPTION_COLOR, if is_glass { GLASS_SURFACE.0 } else { SURFACE.0 }),
             (DWMWA_TEXT_COLOR, INK.0),
         ] {
             let _ = DwmSetWindowAttribute(hwnd, attr, (&value as *const u32).cast(), 4);
@@ -110,12 +140,16 @@ unsafe fn fill_round_rect(dc: HDC, r: RECT, rad_dp: f64, color: COLORREF) {
 }
 
 unsafe fn dark_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let is_glass = active_skin() == UiSkin::LiquidGlass;
+    let surface = if is_glass { GLASS_SURFACE } else { SURFACE };
+    let edge = if is_glass { GLASS_EDGE } else { EDGE };
+    let raised = if is_glass { GLASS_RAISED } else { RAISED };
     match msg {
         WM_ERASEBKGND => {
             let dc = HDC(w.0 as *mut _);
             let mut bounds = RECT::default();
             let _ = GetClientRect(hwnd, &mut bounds);
-            SetDCBrushColor(dc, SURFACE);
+            SetDCBrushColor(dc, surface);
             FillRect(dc, &bounds, HBRUSH(GetStockObject(DC_BRUSH).0));
             if let Ok(field) = GetDlgItem(Some(hwnd), FIELD) {
                 let mut r = RECT::default();
@@ -130,24 +164,26 @@ unsafe fn dark_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     bottom: origin.y + r.bottom - r.top + inset,
                 };
                 let saved = SaveDC(dc);
-                fill_round_rect(dc, well, 10.0, EDGE);
-                draw_particle_border(
-                    dc,
-                    well,
-                    10.0,
-                    BG_OBSIDIAN,
-                    ACCENT_NEBULA_DEEP,
-                    ACCENT_NEBULA,
-                    ACCENT_NEBULA_SOFT,
-                    613,
-                );
+                fill_round_rect(dc, well, 10.0, edge);
+                if !is_glass {
+                    draw_particle_border(
+                        dc,
+                        well,
+                        10.0,
+                        BG_OBSIDIAN,
+                        ACCENT_NEBULA_DEEP,
+                        ACCENT_NEBULA,
+                        ACCENT_NEBULA_SOFT,
+                        613,
+                    );
+                }
                 let _ = RestoreDC(dc, saved);
             }
             LRESULT(1)
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let dc = HDC(w.0 as *mut _);
-            let bg = if msg == WM_CTLCOLORSTATIC { SURFACE } else { EDGE };
+            let bg = if msg == WM_CTLCOLORSTATIC { surface } else { edge };
             SetTextColor(dc, INK);
             SetBkColor(dc, bg);
             SetDCBrushColor(dc, bg);
@@ -161,33 +197,49 @@ unsafe fn dark_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
             let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
             let primary = item.CtlID == IDOK_ as u32;
-            let fill_color = match (primary, pressed) {
-                (true, false) => from_rgb(lerp_rgb(BG_OBSIDIAN, ACCENT_SHIMMER, 0.14)),
-                (true, true) => from_rgb(lerp_rgb(BG_OBSIDIAN, ACCENT_SHIMMER, 0.22)),
-                (false, false) => EDGE,
-                (false, true) => RAISED,
-            };
-            SetDCBrushColor(dc, SURFACE);
+            SetDCBrushColor(dc, surface);
             FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
             let inner = RECT { left: r.left + 1, top: r.top + 1, right: r.right - 1, bottom: r.bottom - 1 };
-            fill_round_rect(dc, inner, 10.0, fill_color);
-            let (core, soft, hi) = if primary {
-                (ACCENT_NEBULA, ACCENT_NEBULA_SOFT, TEXT_PRIMARY)
-            } else if focused {
-                (ACCENT_NEBULA_SOFT, ACCENT_EMBER_GLOW, TEXT_PRIMARY)
-            } else {
-                (ACCENT_NEBULA_DEEP, ACCENT_NEBULA, ACCENT_NEBULA_SOFT)
-            };
-            draw_particle_border(dc, inner, 10.0, BG_OBSIDIAN, core, soft, hi, 821 + item.CtlID);
             let mut buf = [0u16; 128];
             let len = GetWindowTextW(item.hwndItem, &mut buf).max(0) as usize;
-            let label = format!("[ {} ]", String::from_utf16_lossy(&buf[..len]));
-            let mut wide: Vec<u16> = label.encode_utf16().collect();
             let f = SendMessageW(item.hwndItem, WM_GETFONT, None, None);
             SelectObject(dc, HGDIOBJ(f.0 as *mut _));
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, if primary { from_rgb(ACCENT_SHIMMER) } else { INK });
-            DrawTextW(dc, &mut wide, &mut r, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+            if is_glass {
+                let fill_color = match (primary, pressed) {
+                    (true, false) => GLASS_PRIMARY_FILL,
+                    (true, true) => GLASS_PRIMARY_PRESSED,
+                    (false, false) => surface,
+                    (false, true) => raised,
+                };
+                fill_round_rect(dc, inner, 16.0, fill_color);
+                if focused {
+                    stroke_round_rect(dc, inner, 16.0, rgb(130, 178, 210));
+                }
+                SetTextColor(dc, if primary { GLASS_ON_PRIMARY } else { INK });
+                DrawTextW(dc, &mut buf[..len], &mut r, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+            } else {
+                let fill_color = match (primary, pressed) {
+                    (true, false) => from_rgb(lerp_rgb(BG_OBSIDIAN, ACCENT_SHIMMER, 0.14)),
+                    (true, true) => from_rgb(lerp_rgb(BG_OBSIDIAN, ACCENT_SHIMMER, 0.22)),
+                    (false, false) => EDGE,
+                    (false, true) => RAISED,
+                };
+                fill_round_rect(dc, inner, 10.0, fill_color);
+                let (core, soft, hi) = if primary {
+                    (ACCENT_NEBULA, ACCENT_NEBULA_SOFT, TEXT_PRIMARY)
+                } else if focused {
+                    (ACCENT_NEBULA_SOFT, ACCENT_EMBER_GLOW, TEXT_PRIMARY)
+                } else {
+                    (ACCENT_NEBULA_DEEP, ACCENT_NEBULA, ACCENT_NEBULA_SOFT)
+                };
+                draw_particle_border(dc, inner, 10.0, BG_OBSIDIAN, core, soft, hi, 821 + item.CtlID);
+                let raw_label = String::from_utf16_lossy(&buf[..len]);
+                let label = format!("[ {raw_label} ]");
+                let mut wide: Vec<u16> = label.encode_utf16().collect();
+                SetTextColor(dc, if primary { from_rgb(ACCENT_SHIMMER) } else { INK });
+                DrawTextW(dc, &mut wide, &mut r, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+            }
             let _ = RestoreDC(dc, save);
             LRESULT(1)
         }
@@ -197,6 +249,9 @@ unsafe fn dark_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 thread_local! {
     static ANSWER: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+    static PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static TEST_BUTTON: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 fn field_text(hwnd: HWND) -> String {
@@ -213,8 +268,9 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
     match msg {
         WM_COMMAND => {
             let id = (w.0 & 0xFFFF) as i32;
-            if id == IDOK_ || id == IDCANCEL_ {
-                let answer = if id == IDOK_ { Some(field_text(hwnd)) } else { None };
+            if matches!(id, IDOK_ | IDCANCEL_ | IDPAUSE_) {
+                PAUSED.set(id == IDPAUSE_);
+                let answer = if id != IDCANCEL_ { Some(field_text(hwnd)) } else { None };
                 ANSWER.with(|a| *a.borrow_mut() = Some(answer));
                 let _ = unsafe { DestroyWindow(hwnd) };
             }
@@ -231,10 +287,55 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
 
 /// What the user typed or picked; None when they cancel.
 pub fn ask(q: &Question) -> Option<String> {
+    ask_field(q, false)
+}
+
+pub fn edit_instructions() {
+    use crate::instructions::{path, Instructions};
+    let zh = lang::code() == "zh";
+    let title = if zh { "自定义指令" } else { "Custom instructions" };
+    let error = |msg: &str| unsafe {
+        let _ = MessageBoxW(None, &HSTRING::from(msg), &HSTRING::from(title), MB_OK | MB_ICONERROR | MB_TOPMOST);
+    };
+    let Ok((file, original)) = path().and_then(|p| Ok((p.clone(), Instructions::read(&p)?))) else {
+        error(if zh { "无法读取 SkyVox 的 AGENTS.md。请检查文件权限和 UTF-8 编码。" }
+            else { "Cannot read SkyVox AGENTS.md. Check permissions and UTF-8 encoding." });
+        return;
+    };
+    let state = match (original.enabled, zh) {
+        (true, true) => "已启用", (false, true) => "未启用",
+        (true, false) => "Enabled", (false, false) => "Off",
+    };
+    let mut q = Question {
+        heading: format!("{title} · {state} · AGENTS.md"),
+        secret: false, choices: vec![], value: original.text.replace('\n', "\r\n"),
+        note: if zh {
+            "例如：默认用中文，先给结论，再列依据。可用 Markdown，按 Enter 换行。\r\n启用后随主助手的下一次请求和新后台任务发给模型，请勿填写密钥或密码。\r\n停用保留原文，清空保存可恢复默认。指令不会授予额外权限。"
+        } else {
+            "Example: Start with the conclusion and cite sources. Enter inserts a line break.\r\nShared with the main model and new background jobs. Never include secrets.\r\nPause keeps the text. Clear to reset. Preferences grant no permissions."
+        }.into(),
+    };
+    while let Some(value) = ask_field(&q, true) {
+        let edit = Instructions { enabled: !PAUSED.get() && !value.trim().is_empty(), text: value };
+        match edit.save(&file, &original) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                error(if zh { "文件已在别处修改。请复制草稿，取消后重新打开，避免覆盖其他修改。" }
+                    else { "The file changed. Copy your draft, cancel and reopen to avoid overwriting it." });
+            }
+            Err(_) => error(if zh { "保存失败。草稿已保留，请检查文件权限和内容。" }
+                else { "Could not save. Your draft is preserved. Check file permissions and content." }),
+        }
+        q.value = edit.text;
+    }
+}
+
+fn ask_field(q: &Question, multiline: bool) -> Option<String> {
     let k = |v: f64| (v * scale()).round() as i32;
-    let (width, pad) = (k(440.0), k(16.0));
-    let note_h = if q.note.is_empty() { 0 } else { k(36.0) };
-    let height = k(174.0) + note_h;
+    let (width, pad) = (k(if multiline { 620.0 } else { 440.0 }), k(16.0));
+    let note_h = if multiline { k(78.0) } else if q.note.is_empty() { 0 } else { k(36.0) };
+    let edit_h = if multiline { k(240.0).min((unsafe { GetSystemMetrics(SM_CYSCREEN) } - k(300.0)).max(k(80.0))) } else { k(20.0) };
+    let height = k(154.0) + note_h + edit_h;
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: instance, lpszClassName: w!("SkyVoxAsk"),
@@ -256,13 +357,23 @@ pub fn ask(q: &Question) -> Option<String> {
             c
         };
         let inner = width - pad * 2 - k(6.0);
-        child(w!("STATIC"), &format!("// {}", crate::island::ascii::rebrand(&q.heading)),
+        child(w!("STATIC"), &dialog_heading(&q.heading),
             WINDOW_STYLE(SS_NOPREFIX), (pad, pad, inner, k(22.0)), 0);
         if !q.note.is_empty() {
             child(w!("STATIC"), &q.note, WINDOW_STYLE(0), (pad, pad + k(24.0), inner, note_h), 0);
         }
         let y = pad + k(36.0) + note_h;
-        let field = if q.choices.is_empty() {
+        let field = if multiline {
+            let style = WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32);
+            let c = child(w!("EDIT"), &q.value, style, (pad, y, inner, edit_h), FIELD);
+            if c.is_invalid() {
+                let _ = DestroyWindow(hwnd);
+                let _ = DeleteObject(f.into());
+                return None;
+            }
+            SendMessageW(c, windows::Win32::UI::Controls::EM_SETLIMITTEXT, Some(WPARAM(0)), None);
+            c
+        } else if q.choices.is_empty() {
             let style = WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32)
                 | if q.secret { WINDOW_STYLE(ES_PASSWORD as u32) } else { WINDOW_STYLE(0) };
             child(w!("EDIT"), &q.value, style, (pad, y, inner, k(20.0)), FIELD)
@@ -279,18 +390,43 @@ pub fn ask(q: &Question) -> Option<String> {
             c
         };
         let _ = SetWindowTheme(field, w!("DarkMode_Explorer"), None);
-        let (bw, bh, by) = (k(90.0), k(30.0), y + k(40.0));
+        let (bw, bh, by) = (k(if multiline { 144.0 } else { 90.0 }), k(30.0), y + edit_h + k(20.0));
         let btn = WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
         child(w!("BUTTON"), &lang::tr("Cancel", &[]), btn, (width - pad - bw - k(6.0), by, bw, bh), IDCANCEL_);
-        child(w!("BUTTON"), &lang::tr("OK", &[]), btn,
+        let ok = if multiline {
+            let zh = lang::code() == "zh";
+            child(w!("BUTTON"), if zh { "保存并停用" } else { "Save and pause" }, btn, (pad, by, bw, bh), IDPAUSE_);
+            if zh { "保存并启用" } else { "Save and enable" }.to_string()
+        } else { lang::tr("OK", &[]) };
+        child(w!("BUTTON"), &ok, btn,
               (width - pad - bw * 2 - k(14.0), by, bw, bh), IDOK_);
         ANSWER.with(|a| *a.borrow_mut() = None);
+        #[cfg(test)]
+        if let Some(id) = TEST_BUTTON.take() {
+            // Exercise native EDIT and button notifications before showing or activating the window.
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            assert_eq!(field_text(hwnd), q.value);
+            assert_ne!(GetWindowLongW(field, GWL_STYLE) & ES_WANTRETURN, 0);
+            let end = q.value.encode_utf16().count() as usize;
+            SendMessageW(field, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+            for unit in "\r新行".encode_utf16() {
+                SendMessageW(field, WM_CHAR, Some(WPARAM(unit as usize)), Some(LPARAM(1)));
+            }
+            let button = GetDlgItem(Some(hwnd), id).unwrap();
+            SendMessageW(button, BM_CLICK, None, None);
+            let _ = DeleteObject(f.into());
+            return ANSWER.with(|a| a.borrow_mut().take()).expect("button did not answer");
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(field));
         let mut msg = MSG::default();
         while ANSWER.with(|a| a.borrow().is_none()) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.message == WM_KEYDOWN && msg.hwnd == field && msg.wParam.0 == 13
+            if multiline && msg.hwnd == field && msg.message == WM_CHAR && msg.wParam.0 == 1 {
+                SendMessageW(field, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                continue;
+            }
+            if !multiline && msg.message == WM_KEYDOWN && msg.hwnd == field && msg.wParam.0 == 13
                 && (q.choices.is_empty() || SendMessageW(field, CB_GETDROPPEDSTATE, None, None).0 == 0) {
                 SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(IDOK_ as usize)), None);
                 continue;
@@ -303,6 +439,18 @@ pub fn ask(q: &Question) -> Option<String> {
         }
         let _ = DeleteObject(f.into());
         ANSWER.with(|a| a.borrow_mut().take()).flatten()
+    }
+}
+
+#[test]
+fn hidden_markdown_editor_keeps_newlines_and_distinguishes_save_pause_cancel() {
+    let q = Question { heading:"AGENTS.md".into(), value:"# 第一行\r\n中文".into(),
+        note:"Markdown".into(), secret:false, choices:vec![] };
+    for button in [IDOK_, IDPAUSE_, IDCANCEL_] {
+        TEST_BUTTON.set(Some(button));
+        let text = ask_field(&q, true);
+        assert_eq!(text, (button != IDCANCEL_).then(|| format!("{}\r\n新行", q.value)));
+        assert_eq!(PAUSED.get(), button == IDPAUSE_);
     }
 }
 
@@ -364,7 +512,7 @@ pub fn confirm(heading: &str, note: &str, ok_label: &str) -> bool {
         let inner = width - pad * 2 - k(6.0);
         child(
             w!("STATIC"),
-            &format!("// {}", crate::island::ascii::rebrand(heading)),
+            &dialog_heading(heading),
             WINDOW_STYLE(SS_NOPREFIX),
             (pad, pad, inner, k(22.0)),
             0,
@@ -580,7 +728,15 @@ fn handle_captured_key(hwnd: HWND, spec: HotkeySpec) {
                     st.tone = CaptureTone::Ready;
                 }
             });
-            set_ctrl_text(hwnd, CAPTURE_BOX, &crate::island::ascii::hotkey_badge(&formatted));
+            set_ctrl_text(
+                hwnd,
+                CAPTURE_BOX,
+                &if active_skin() == UiSkin::LiquidGlass {
+                    formatted.clone()
+                } else {
+                    crate::island::ascii::hotkey_badge(&formatted)
+                },
+            );
             let status = if taps < MAX_HOTKEY_TAPS {
                 if zh {
                     format!("已录制：{formatted} — 短按连敲可升至 {}x，或点击保存", taps + 1)
@@ -685,19 +841,22 @@ unsafe extern "system" fn capture_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
                         ),
                     };
                     unsafe {
-                        SetDCBrushColor(hdc, SURFACE);
+                        let is_glass = active_skin() == UiSkin::LiquidGlass;
+                        SetDCBrushColor(hdc, if is_glass { GLASS_SURFACE } else { SURFACE });
                         let _ = FillRect(hdc, &st.box_rect, HBRUSH(GetStockObject(DC_BRUSH).0));
                         fill_round_rect(hdc, st.box_rect, 12.0, bg_color);
-                        draw_particle_border(
-                            hdc,
-                            st.box_rect,
-                            12.0,
-                            BG_OBSIDIAN,
-                            core,
-                            soft,
-                            hi,
-                            seed,
-                        );
+                        if !is_glass {
+                            draw_particle_border(
+                                hdc,
+                                st.box_rect,
+                                12.0,
+                                BG_OBSIDIAN,
+                                core,
+                                soft,
+                                hi,
+                                seed,
+                            );
+                        }
                     }
                 }
             });
@@ -738,7 +897,7 @@ unsafe extern "system" fn capture_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARA
                 unsafe {
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, fg);
-                    SetDCBrushColor(hdc, SURFACE);
+                    SetDCBrushColor(hdc, if active_skin() == UiSkin::LiquidGlass { GLASS_SURFACE } else { SURFACE });
                     return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
                 }
             }
@@ -875,7 +1034,7 @@ pub fn capture_hotkey_slot(
             c
         };
 
-        child(w!("STATIC"), &format!("// {heading}"), WINDOW_STYLE(SS_NOPREFIX),
+        child(w!("STATIC"), &dialog_heading(heading), WINDOW_STYLE(SS_NOPREFIX),
             (pad, pad, inner, heading_h), 0, f_heading);
         if !note.is_empty() {
             child(
@@ -891,6 +1050,9 @@ pub fn capture_hotkey_slot(
         let inset = k(4.0).max(3);
         let zh = lang::code() == "zh";
         let current_label = match current {
+            Some(spec) if active_skin() == UiSkin::LiquidGlass => spec.format(),
+            None if active_skin() == UiSkin::LiquidGlass =>
+                if zh { "按键录制快捷键".into() } else { "Press a shortcut".into() },
             Some(spec) => crate::island::ascii::hotkey_badge(&spec.format()),
             None => if zh { "[ 未设置 — 请按键录制 ]".into() } else { "[ Unset — press a key ]".into() },
         };

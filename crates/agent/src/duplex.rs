@@ -19,6 +19,12 @@ pub const HOLD: usize = 1280;
 pub const CUSHION: usize = 640;
 /// Microphone buffer delay for timestamped alignment: HOLD (80 ms lead) + CUSHION (40 ms jitter absorb) = 120 ms.
 pub const TIMED_MIC_DELAY: usize = HOLD + CUSHION;
+/// Reference lead in confirmed headphone-isolated low-latency mode (0 ms; no acoustic speaker-to-mic loop).
+pub const HEADPHONES_HOLD: usize = 0;
+/// Jitter cushion in confirmed headphone-isolated low-latency mode (20 ms = 320 samples at 16 kHz).
+pub const HEADPHONES_CUSHION: usize = 320;
+/// Total microphone buffer delay in headphone-isolated low-latency mode (20 ms, saving 100 ms vs speaker mode).
+pub const HEADPHONES_MIC_DELAY: usize = HEADPHONES_HOLD + HEADPHONES_CUSHION;
 /// How long the queue is watched to learn how much usually waits in it, and over how long that is averaged (10 s).
 const WATCH: f64 = 10.0 * RATE as f64;
 /// How far from the usual it may stand, on average, with nothing done about it (6 ms): pieces do not come evenly.
@@ -126,19 +132,96 @@ pub enum RefState {
     Interrupted,
 }
 
+/// Latency profile for timestamped duplex alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignProfile {
+    /// Default safe profile for speakers or uncertain acoustics: 120 ms mic delay (80 ms lead + 40 ms cushion).
+    SpeakerConservative,
+    /// Low-latency profile for confirmed headphone isolation: 20 ms mic delay (saving 100 ms).
+    HeadphonesLowLatency,
+}
+
+impl Default for AlignProfile {
+    fn default() -> Self {
+        Self::SpeakerConservative
+    }
+}
+
+impl AlignProfile {
+    /// Target microphone buffer depth in samples.
+    #[inline]
+    pub const fn mic_delay_samples(self) -> usize {
+        match self {
+            Self::SpeakerConservative => TIMED_MIC_DELAY,
+            Self::HeadphonesLowLatency => HEADPHONES_MIC_DELAY,
+        }
+    }
+
+    /// Reference lead relative to the emitted microphone frame, in samples.
+    #[inline]
+    pub const fn ref_lead_samples(self) -> usize {
+        match self {
+            Self::SpeakerConservative => HOLD,
+            Self::HeadphonesLowLatency => HEADPHONES_HOLD,
+        }
+    }
+
+    /// Target microphone buffer delay in milliseconds.
+    #[inline]
+    pub const fn mic_delay_ms(self) -> u32 {
+        match self {
+            Self::SpeakerConservative => 120,
+            Self::HeadphonesLowLatency => 20,
+        }
+    }
+}
+
+/// Reason why `TimedAligner` fell back from low-latency headphone mode to conservative 120 ms mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackReason {
+    SpeakerLeakage,
+    ClockDrift,
+    DeviceSwitch,
+    DoubleTalkUncertain,
+    ReferenceUnderrun,
+    Manual,
+}
+
+/// High-level acoustic condition reported by the echo canceller or audio device monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcousticCondition {
+    /// Confirmed headphone isolation with stable reference path.
+    HeadphonesIsolated,
+    /// Acoustic leakage from speakers detected on microphone.
+    SpeakerLeakage,
+    /// Uncertain double-talk or unconverged AEC state.
+    DoubleTalkUncertain,
+    /// Output or input audio device changed.
+    DeviceSwitched,
+}
+
 /// Lightweight diagnostics for timestamped duplex alignment.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AlignStats {
     pub state: Option<RefState>,
+    pub profile: AlignProfile,
     pub interruptions: usize,
     pub recoveries: usize,
     pub played_gaps_filled: usize,
     pub mic_gaps_filled: usize,
     pub underrun_samples: usize,
+    pub profile_switches: usize,
+    pub conservative_fallbacks: usize,
+    pub last_fallback: Option<FallbackReason>,
 }
 
-/// Strict timestamp-based aligner keeping the played reference ahead of the microphone by `HOLD` samples (80 ms).
-/// Both timestamps must be in seconds on the same monotonic clock (e.g. Windows QPC).
+/// Strict timestamp-based aligner keeping the played reference aligned to the microphone.
+///
+/// Defaults to [`AlignProfile::SpeakerConservative`] (120 ms buffer, 80 ms reference lead).
+/// When confirmed headphone isolation is active, [`Self::set_profile`] smoothly switches to
+/// [`AlignProfile::HeadphonesLowLatency`] (20 ms buffer, saving 100 ms) without dropping speech
+/// samples, and automatically falls back to conservative 120 ms on speaker leakage, clock drift,
+/// device switch, reference underrun, or uncertain double-talk.
 pub struct TimedAligner {
     far: Vec<i16>,
     mic_buf: VecDeque<i16>,
@@ -146,6 +229,8 @@ pub struct TimedAligner {
     played_buf: VecDeque<i16>,
     played_head_t: Option<f64>,
     ref_state: RefState,
+    profile: AlignProfile,
+    last_emitted_near: i16,
     stats: AlignStats,
     logged_underrun: bool,
 }
@@ -158,9 +243,12 @@ impl Default for TimedAligner {
 
 impl TimedAligner {
     const GAP_TOL: f64 = 0.006;         // 6 ms jitter tolerance before filling/trimming
+    const LOW_LATENCY_MAX_GAP: f64 = 0.015; // >15 ms reference/mic timestamp anomaly triggers conservative fallback
     const BIG_JUMP: f64 = 2.0;          // > 2 s jump resets the stream anchor
     const KEEP_HISTORY: f64 = 0.05;     // retain 50 ms behind current read head for interpolation/jitter
     const DRIFT_ALPHA: f64 = 0.25;      // smooth QPC clock drift tracking factor
+    const SILENCE_ABS_THRESHOLD: i16 = 64; // samples at or below this magnitude may be safely contracted during down-switch
+    const RAMP_SAMPLES: usize = 16;     // 1 ms click-free decay ramp when inserting conservative cushion
 
     pub fn new() -> Self {
         Self {
@@ -170,7 +258,13 @@ impl TimedAligner {
             played_buf: VecDeque::with_capacity(MOST),
             played_head_t: None,
             ref_state: RefState::Starting,
-            stats: AlignStats { state: Some(RefState::Starting), ..AlignStats::default() },
+            profile: AlignProfile::SpeakerConservative,
+            last_emitted_near: 0,
+            stats: AlignStats {
+                state: Some(RefState::Starting),
+                profile: AlignProfile::SpeakerConservative,
+                ..AlignStats::default()
+            },
             logged_underrun: false,
         }
     }
@@ -179,12 +273,114 @@ impl TimedAligner {
         self.ref_state
     }
 
+    pub fn profile(&self) -> AlignProfile {
+        self.profile
+    }
+
+    pub fn target_delay_samples(&self) -> usize {
+        self.profile.mic_delay_samples()
+    }
+
+    pub fn ref_lead_samples(&self) -> usize {
+        self.profile.ref_lead_samples()
+    }
+
+    /// Current buffered microphone delay in samples (reflects live transition state).
+    pub fn current_delay_samples(&self) -> usize {
+        self.mic_buf.len()
+    }
+
     pub fn stats(&self) -> AlignStats {
         self.stats
     }
 
+    /// Smoothly switch alignment latency profile at runtime without dropping speech frames.
+    ///
+    /// - Switching to [`AlignProfile::HeadphonesLowLatency`] is only permitted when the playback
+    ///   reference stream is not interrupted; excess buffered silence is contracted gracefully
+    ///   while any active speech samples are preserved verbatim.
+    /// - Switching to [`AlignProfile::SpeakerConservative`] immediately restores the full 120 ms
+    ///   buffer and 80 ms reference lead by prepending a click-free silence cushion so no buffered
+    ///   speech samples are dropped.
+    ///
+    /// Returns `true` if the active profile changed.
+    pub fn set_profile(&mut self, profile: AlignProfile) -> bool {
+        if profile == self.profile {
+            return false;
+        }
+        match profile {
+            AlignProfile::HeadphonesLowLatency => {
+                if self.ref_state == RefState::Interrupted {
+                    return false;
+                }
+                self.profile = AlignProfile::HeadphonesLowLatency;
+                self.stats.profile = self.profile;
+                self.stats.profile_switches += 1;
+                true
+            }
+            AlignProfile::SpeakerConservative => self.fallback_to_conservative(FallbackReason::Manual),
+        }
+    }
+
+    /// Immediately and seamlessly fall back to [`AlignProfile::SpeakerConservative`] (120 ms),
+    /// preserving every buffered microphone sample with a click-free cushion.
+    ///
+    /// Returns `true` if the aligner was previously in low-latency mode.
+    pub fn fallback_to_conservative(&mut self, reason: FallbackReason) -> bool {
+        if self.profile == AlignProfile::SpeakerConservative {
+            self.stats.last_fallback = Some(reason);
+            return false;
+        }
+        self.profile = AlignProfile::SpeakerConservative;
+        self.stats.profile = self.profile;
+        self.stats.profile_switches += 1;
+        if reason != FallbackReason::Manual {
+            self.stats.conservative_fallbacks += 1;
+        }
+        self.stats.last_fallback = Some(reason);
+
+        // Immediately restore the 120 ms cushion ahead of buffered mic audio without dropping a single sample.
+        if let Some(head_t) = self.mic_head_t {
+            let deficit = TIMED_MIC_DELAY.saturating_sub(self.mic_buf.len());
+            if deficit > 0 {
+                let ramp = Self::RAMP_SAMPLES.min(deficit);
+                // Prepend in reverse order so index 0 is the smooth decay from `last_emitted_near` to 0.
+                for _ in ramp..deficit {
+                    self.mic_buf.push_front(0);
+                }
+                for i in (0..ramp).rev() {
+                    let weight = (ramp - 1 - i) as f32 / ramp as f32;
+                    let s = (self.last_emitted_near as f32 * weight).round().clamp(-32768.0, 32767.0) as i16;
+                    self.mic_buf.push_front(s);
+                }
+                self.mic_head_t = Some(head_t - deficit as f64 / RATE as f64);
+            }
+        }
+        true
+    }
+
+    /// Convenience bridge from acoustic / device monitoring events to profile control.
+    pub fn notify_acoustic_condition(&mut self, condition: AcousticCondition) -> AlignProfile {
+        match condition {
+            AcousticCondition::HeadphonesIsolated => {
+                self.set_profile(AlignProfile::HeadphonesLowLatency);
+            }
+            AcousticCondition::SpeakerLeakage => {
+                self.fallback_to_conservative(FallbackReason::SpeakerLeakage);
+            }
+            AcousticCondition::DoubleTalkUncertain => {
+                self.fallback_to_conservative(FallbackReason::DoubleTalkUncertain);
+            }
+            AcousticCondition::DeviceSwitched => {
+                self.fallback_to_conservative(FallbackReason::DeviceSwitch);
+            }
+        }
+        self.profile
+    }
+
     /// Notify that the playback reference stream stopped, errored, or is switching output devices.
-    /// Clears stale reference audio so misaligned samples are never fed into AEC3.
+    /// Clears stale reference audio so misaligned samples are never fed into AEC3, and immediately
+    /// falls back to conservative 120 ms delay if currently in low-latency mode.
     pub fn mark_played_interrupted(&mut self, reason: &str) {
         let was_active = self.ref_state == RefState::Active;
         self.played_buf.clear();
@@ -193,6 +389,7 @@ impl TimedAligner {
         self.stats.state = Some(RefState::Interrupted);
         self.stats.interruptions += 1;
         self.logged_underrun = false;
+        self.fallback_to_conservative(FallbackReason::DeviceSwitch);
         if was_active {
             eprintln!("[skyvox-duplex] playback reference interrupted ({reason}); muting reference until re-synced");
         }
@@ -226,6 +423,9 @@ impl TimedAligner {
             Some(head_t) => {
                 let expected_tail = head_t + self.played_buf.len() as f64 / RATE as f64;
                 let gap = at - expected_tail;
+                if self.profile == AlignProfile::HeadphonesLowLatency && gap.abs() > Self::LOW_LATENCY_MAX_GAP {
+                    self.fallback_to_conservative(FallbackReason::ClockDrift);
+                }
                 if gap.abs() > Self::BIG_JUMP {
                     self.played_buf.clear();
                     self.played_buf.extend(played);
@@ -257,7 +457,7 @@ impl TimedAligner {
     }
 
     /// Push a chunk of microphone samples whose sample 0 was captured at `mic_at` (seconds), and return stereo
-    /// interleaved `(near, far)` samples of length `mic.len()` with `far` leading `near` by `HOLD` samples (80 ms).
+    /// interleaved `(near, far)` samples of length `mic.len()` with `far` aligned according to the active profile.
     pub fn join_samples(&mut self, mic_at: f64, mic: &[i16]) -> Vec<(i16, i16)> {
         let mut out = Vec::with_capacity(mic.len());
         self.join_iter(mic_at, mic.iter().copied(), |m, p| out.push((m, p)));
@@ -270,24 +470,32 @@ impl TimedAligner {
             return;
         }
         if !mic_at.is_finite() {
-            for m in mic { emit_pair(m, 0); }
+            for m in mic {
+                self.last_emitted_near = m;
+                emit_pair(m, 0);
+            }
             return;
         }
+        let init_delay = self.profile.mic_delay_samples();
         match self.mic_head_t {
             None => {
                 self.mic_buf.clear();
-                self.mic_buf.extend(std::iter::repeat(0i16).take(TIMED_MIC_DELAY));
+                self.mic_buf.extend(std::iter::repeat(0i16).take(init_delay));
                 self.mic_buf.extend(mic);
-                self.mic_head_t = Some(mic_at - TIMED_MIC_DELAY as f64 / RATE as f64);
+                self.mic_head_t = Some(mic_at - init_delay as f64 / RATE as f64);
             }
             Some(head_t) => {
                 let expected_tail = head_t + self.mic_buf.len() as f64 / RATE as f64;
                 let gap = mic_at - expected_tail;
+                if self.profile == AlignProfile::HeadphonesLowLatency && gap.abs() > Self::LOW_LATENCY_MAX_GAP {
+                    self.fallback_to_conservative(FallbackReason::ClockDrift);
+                }
+                let active_delay = self.profile.mic_delay_samples();
                 if gap.abs() > Self::BIG_JUMP {
                     self.mic_buf.clear();
-                    self.mic_buf.extend(std::iter::repeat(0i16).take(TIMED_MIC_DELAY));
+                    self.mic_buf.extend(std::iter::repeat(0i16).take(active_delay));
                     self.mic_buf.extend(mic);
-                    self.mic_head_t = Some(mic_at - TIMED_MIC_DELAY as f64 / RATE as f64);
+                    self.mic_head_t = Some(mic_at - active_delay as f64 / RATE as f64);
                 } else if gap > Self::GAP_TOL {
                     let silent = (gap * RATE as f64).round() as usize;
                     self.mic_buf.extend(std::iter::repeat(0i16).take(silent));
@@ -305,19 +513,45 @@ impl TimedAligner {
             }
         }
 
-        // Keep mic_buf bounded around TIMED_MIC_DELAY while emitting exactly `n` samples aligned to `near_t`.
-        let extra = self.mic_buf.len().saturating_sub(TIMED_MIC_DELAY + n);
+        // Smoothly contract excess leading silence when transitioning down to low-latency mode
+        // without dropping active speech samples.
+        let target_delay = self.profile.mic_delay_samples();
+        let target_cap = target_delay + n;
+        if self.mic_buf.len() > target_cap {
+            let excess = self.mic_buf.len() - target_cap;
+            if self.profile == AlignProfile::HeadphonesLowLatency {
+                let quiet_prefix = self
+                    .mic_buf
+                    .iter()
+                    .take(excess)
+                    .take_while(|&&s| s.saturating_abs() <= Self::SILENCE_ABS_THRESHOLD)
+                    .count();
+                if quiet_prefix > 0 {
+                    self.mic_buf.drain(..quiet_prefix);
+                    if let Some(head_t) = self.mic_head_t.as_mut() {
+                        *head_t += quiet_prefix as f64 / RATE as f64;
+                    }
+                }
+            }
+        }
+
+        // Hard safety cap at conservative ceiling so memory and latency stay strictly bounded.
+        let hard_cap = TIMED_MIC_DELAY + n;
+        let extra = self.mic_buf.len().saturating_sub(hard_cap);
         if extra > 0 {
             self.mic_buf.drain(..extra);
             if let Some(head_t) = self.mic_head_t.as_mut() {
                 *head_t += extra as f64 / RATE as f64;
             }
         }
+
         let emit = n.min(self.mic_buf.len());
         let near_t = self.mic_head_t.unwrap_or(mic_at);
-        let far_t = near_t + HOLD as f64 / RATE as f64;
+        let ref_lead = self.profile.ref_lead_samples();
+        let far_t = near_t + ref_lead as f64 / RATE as f64;
         self.sample_played(far_t, emit);
         for (near, &far) in self.mic_buf.drain(..emit).zip(&self.far) {
+            self.last_emitted_near = near;
             emit_pair(near, far);
         }
         if let Some(head_t) = self.mic_head_t.as_mut() {
@@ -346,6 +580,9 @@ impl TimedAligner {
         if p_len == 0 {
             self.stats.underrun_samples += n;
             out.resize(n, 0);
+            if self.profile == AlignProfile::HeadphonesLowLatency {
+                self.fallback_to_conservative(FallbackReason::ReferenceUnderrun);
+            }
             return;
         }
         let buf = self.played_buf.make_contiguous();
@@ -373,15 +610,20 @@ impl TimedAligner {
         }
         if late_missing > 0 {
             self.stats.underrun_samples += late_missing;
-            if late_missing >= n / 2 && !self.logged_underrun {
-                self.logged_underrun = true;
-                let p_tail = p_head + p_len as f64 / RATE as f64;
-                eprintln!(
-                    "[skyvox-duplex] playback reference lagging behind target by {:.1} ms (far_end={:.3}s, ref_tail={:.3}s)",
-                    (far_t + n as f64 / RATE as f64 - p_tail) * 1000.0,
-                    far_t + n as f64 / RATE as f64,
-                    p_tail
-                );
+            if late_missing >= n / 2 {
+                if self.profile == AlignProfile::HeadphonesLowLatency {
+                    self.fallback_to_conservative(FallbackReason::ReferenceUnderrun);
+                }
+                if !self.logged_underrun {
+                    self.logged_underrun = true;
+                    let p_tail = p_head + p_len as f64 / RATE as f64;
+                    eprintln!(
+                        "[skyvox-duplex] playback reference lagging behind target by {:.1} ms (far_end={:.3}s, ref_tail={:.3}s)",
+                        (far_t + n as f64 / RATE as f64 - p_tail) * 1000.0,
+                        far_t + n as f64 / RATE as f64,
+                        p_tail
+                    );
+                }
             }
         } else {
             self.logged_underrun = false;

@@ -52,19 +52,19 @@ pub fn id(h: HWND) -> String {
     format!("0x{:08x}", h.0 as usize)
 }
 
-fn text(h: HWND) -> String {
+pub(super) fn text(h: HWND) -> String {
     let mut buf = [0u16; 512];
     let n = unsafe { GetWindowTextW(h, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-fn class(h: HWND) -> String {
+pub(super) fn class(h: HWND) -> String {
     let mut buf = [0u16; 256];
     let n = unsafe { GetClassNameW(h, &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-fn process_path(pid: u32) -> String {
+pub(super) fn process_path(pid: u32) -> String {
     unsafe {
         let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
         let mut buf = [0u16; 1024];
@@ -73,6 +73,37 @@ fn process_path(pid: u32) -> String {
         let _ = CloseHandle(p);
         if ok { String::from_utf16_lossy(&buf[..n as usize]) } else { String::new() }
     }
+}
+
+/// Every top-level window, front to back.
+pub(super) fn top_level() -> Vec<HWND> {
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
+        BOOL(1)
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
+    }
+    all
+}
+
+/// Whether a window is shown by its styles but not on the screen (a suspended app, another virtual desktop).
+pub(super) fn cloaked(h: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4) }.is_ok() && cloaked != 0
+}
+
+/// A window's box in pixels as it is seen, without the invisible border around it.
+pub(super) fn bounds(h: HWND) -> RECT {
+    let mut r = RECT::default();
+    unsafe {
+        if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _,
+                                 std::mem::size_of::<RECT>() as u32).is_err() {
+            let _ = GetWindowRect(h, &mut r);
+        }
+    }
+    r
 }
 
 /// A program's own name for itself (its FileDescription: "Google Chrome", or Notepad's in the system's language).
@@ -128,14 +159,7 @@ const POPUPS: usize = 8;
 /// the menus Windows draws in windows of their own (class #32768) on that window's thread, the popups it owns (lists
 /// that drop down, flyouts) and the app's tooltips; each one that shows, POPUPS of them at most.
 pub fn popups(of: HWND) -> Vec<HWND> {
-    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
-        unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
-        BOOL(1)
-    }
-    let mut all: Vec<HWND> = Vec::new();
-    unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
-    }
+    let all = top_level();
     let mut pid = 0u32;
     let thread = unsafe { GetWindowThreadProcessId(of, Some(&mut pid)) };
     all.into_iter().filter(|&h| h != of && unsafe {
@@ -145,14 +169,42 @@ pub fn popups(of: HWND) -> Vec<HWND> {
         let owned = GetWindow(h, GW_OWNER).map_or(false, |o| o == of);
         let mine = (kind == "#32768" && on == thread) || owned || (kind == "tooltips_class32" && theirs == pid);
         let mut r = RECT::default();
-        let mut cloaked = 0u32;
         mine && IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() && r.right > r.left && r.bottom > r.top
-            && !(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0)
+            && !cloaked(h)
     }).take(POPUPS).collect()
 }
 
 pub struct Apps {
     names: Mutex<HashMap<String, String>>,     // a program's path: its name
+}
+
+struct HiddenWin {
+    hwnd: HWND,
+    exe: String,
+    app: String,
+    title: String,
+    class: String,
+    path: String,
+    visible: bool,
+    minimized: bool,
+    has_owner: bool,
+    area: i64,
+}
+
+impl HiddenWin {
+    fn as_candidate(&self) -> named::HiddenCandidate<'_> {
+        named::HiddenCandidate {
+            exe: &self.exe,
+            app: &self.app,
+            title: &self.title,
+            class: &self.class,
+            path: &self.path,
+            visible: self.visible,
+            minimized: self.minimized,
+            has_owner: self.has_owner,
+            area: self.area,
+        }
+    }
 }
 
 impl Apps {
@@ -179,13 +231,7 @@ impl Apps {
         let path = process_path(pid);
         let title = text(h);
         let exe = Path::new(&path).file_stem().map_or(String::new(), |s| s.to_string_lossy().to_lowercase());
-        let mut rect = RECT::default();
-        unsafe {
-            if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut rect as *mut _ as *mut _,
-                                     std::mem::size_of::<RECT>() as u32).is_err() {
-                let _ = GetWindowRect(h, &mut rect);
-            }
-        }
+        let rect = bounds(h);
         let minimized = unsafe { IsIconic(h) }.as_bool();
         Win { hwnd: h, pid, exe, app: self.app_name(&path, &title), title, rect, minimized }
     }
@@ -197,14 +243,7 @@ impl Apps {
 
     /// The app windows, front to back, at most `most`: those minimized too with `minimized`.
     fn all(&self, minimized: bool, most: usize) -> Vec<Win> {
-        unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
-            unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
-            BOOL(1)
-        }
-        let mut all: Vec<HWND> = Vec::new();
-        unsafe {
-            let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
-        }
+        let all = top_level();
         let mut out = Vec::new();
         for h in all {
             unsafe {
@@ -215,8 +254,7 @@ impl Apps {
                 if ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0 {
                     continue;
                 }
-                let mut cloaked = 0u32;
-                if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4).is_ok() && cloaked != 0 {
+                if cloaked(h) {
                     continue;
                 }
             }
@@ -266,15 +304,173 @@ impl Apps {
         named::titled(words, &all.iter().map(Win::seen).collect::<Vec<_>>()).map(|i| all[i].hwnd)
     }
 
-    /// The app in front: its frontmost window raised (a minimized one brought back first), or the app started when it
-    /// has none. An app installed by that name comes before a window that only has it in its title (a web page about
-    /// the app).
-    pub fn activate(&self, target: &str) -> Result<(), Error> {
-        if let Some(h) = self.find(target) {
-            return front(h);
+    /// Fast native scan of all top-level windows (including hidden `IsWindowVisible == false` tray windows)
+    /// plus message-only windows for running single-instance tray processes. Caches `process_path` per PID
+    /// and skips `GetFileVersionInfoW` for unrelated processes so the entire scan completes in a few milliseconds.
+    fn scan_hidden_candidates(&self, target: &str) -> Vec<HiddenWin> {
+        let all = top_level();
+
+        let me = std::process::id();
+        let norm = named::normalize_target(target);
+        let t = norm.strip_suffix(".exe").unwrap_or(&norm);
+        let programs = known(t).map_or(&[][..], |k| k.0);
+        let target_canon = named::canonical_english(t);
+        let mut pid_cache: HashMap<u32, (String, String)> = HashMap::new();
+        let mut resolve_pid = |pid: u32| -> (String, String) {
+            if let Some(cached) = pid_cache.get(&pid) {
+                return cached.clone();
+            }
+            let path = process_path(pid);
+            let exe = Path::new(&path)
+                .file_stem()
+                .map_or(String::new(), |s| s.to_string_lossy().to_lowercase());
+            let pair = (path, exe);
+            pid_cache.insert(pid, pair.clone());
+            pair
+        };
+
+        let mut out = Vec::new();
+        for h in all {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            if pid == 0 || pid == me {
+                continue;
+            }
+            let cls = class(h);
+            if shell(&cls) {
+                continue;
+            }
+            let (path, exe) = resolve_pid(pid);
+            let title = text(h);
+            let exe_hit = programs.contains(&exe.as_str()) || (!t.is_empty() && exe == t);
+            let title_hit = !title.is_empty()
+                && (named::canonical_english(&title.to_lowercase()) == target_canon
+                    || (t.chars().count() >= 2 && title.to_lowercase().contains(t)));
+            let class_hit = matches!(
+                cls.as_str(),
+                "WeChatMainWndForPC" | "mmui::MainWindow" | "WeWorkWindow" | "StandardFrame_DingTalk"
+            );
+            let app = if exe_hit || title_hit || class_hit {
+                self.app_name(&path, &title)
+            } else {
+                // Use cached FileDescription if already known, without touching disk for unrelated apps.
+                self.names.lock().unwrap().get(&path).cloned().unwrap_or_default()
+            };
+            let visible = unsafe { IsWindowVisible(h) }.as_bool();
+            let minimized = unsafe { IsIconic(h) }.as_bool();
+            let has_owner = unsafe { GetWindow(h, GW_OWNER) }.map_or(false, |o| !o.is_invalid());
+            let mut rect = RECT::default();
+            let area = if unsafe { GetWindowRect(h, &mut rect) }.is_ok() {
+                i64::from((rect.right - rect.left).max(0)) * i64::from((rect.bottom - rect.top).max(0))
+            } else {
+                0
+            };
+            out.push(HiddenWin {
+                hwnd: h,
+                exe,
+                app,
+                title,
+                class: cls,
+                path,
+                visible,
+                minimized,
+                has_owner,
+                area,
+            });
         }
-        let mut name = target.trim().to_string();
-        if !known(target).is_some_and(|k| run(k.1, "").is_ok()) {
+
+        // Also inspect message-only windows so single-instance tray processes whose main window
+        // was completely destroyed (e.g. Weixin 4.x closed to tray) still resolve their exact running exe path.
+        let mut msg_hwnd = HWND::default();
+        loop {
+            let next = unsafe { FindWindowExW(Some(HWND_MESSAGE), Some(msg_hwnd), PCWSTR::null(), PCWSTR::null()) };
+            let Ok(h) = next else { break };
+            if h.is_invalid() {
+                break;
+            }
+            msg_hwnd = h;
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            if pid == 0 || pid == me {
+                continue;
+            }
+            let (path, exe) = resolve_pid(pid);
+            if path.is_empty() || !named::is_single_instance_tray_app(&exe) {
+                continue;
+            }
+            if programs.contains(&exe.as_str()) || (!t.is_empty() && exe == t) {
+                out.push(HiddenWin {
+                    hwnd: h,
+                    exe,
+                    app: String::new(),
+                    title: String::new(),
+                    class: "Chrome_MessageWindow".to_string(),
+                    path,
+                    visible: false,
+                    minimized: false,
+                    has_owner: true,
+                    area: 0,
+                });
+                break;
+            }
+        }
+        out
+    }
+
+    fn wait_and_front(&self, name: &str, max_iters: usize, interval_ms: u64, require_stays: bool) {
+        for _ in 0..max_iters {
+            std::thread::sleep(Duration::from_millis(interval_ms));
+            if let Some(h) = self.find(name).or_else(|| self.titled(name)) {
+                if front(h).is_ok() && (!require_stays || stays(h)) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The app in front: its frontmost window raised (a minimized or tray-hidden one brought back first),
+    /// or its running single-instance executable re-invoked to pop up its existing window without launching
+    /// a duplicate instance, or the app started when it is not running. An app installed by that name comes
+    /// before a window that only has it in its title (a web page about the app).
+    pub fn activate(&self, target: &str) -> Result<(), Error> {
+        let visible = self.all(true, usize::MAX);
+        let seen: Vec<Seen<'_>> = visible.iter().map(Win::seen).collect();
+        if let Some(idx) = named::window(target, &seen) {
+            return front(visible[idx].hwnd);
+        }
+
+        // Fast native wake path for tray-hidden windows & running single-instance apps (WeChat/QQ/Feishu/DingTalk/T3).
+        let hidden = self.scan_hidden_candidates(target);
+        let hidden_views: Vec<named::HiddenCandidate<'_>> =
+            hidden.iter().map(HiddenWin::as_candidate).collect();
+        match named::plan_activation(target, &seen, &hidden_views) {
+            named::ActivationPlan::VisibleWindow(idx) => return front(visible[idx].hwnd),
+            named::ActivationPlan::HiddenWindow(idx) => {
+                let win = &hidden[idx];
+                if wake_hidden(win.hwnd).is_ok() {
+                    return Ok(());
+                }
+                if named::is_single_instance_tray_app(&win.exe) && !win.path.is_empty() {
+                    run(&win.path, "")?;
+                    self.wait_and_front(target, 40, 50, false);
+                    return Ok(());
+                }
+            }
+            named::ActivationPlan::SingleInstanceRelaunch { exe_path } => {
+                run(&exe_path, "")?;
+                self.wait_and_front(target, 40, 50, false);
+                return Ok(());
+            }
+            named::ActivationPlan::LaunchFallback => {}
+        }
+
+        let normalized = named::normalize_target(target);
+        let mut name = if normalized.is_empty() {
+            target.trim().to_string()
+        } else {
+            normalized
+        };
+        if !known(&name).is_some_and(|k| run(k.1, "").is_ok()) {
             if let Some(app) = listed(&name)? {
                 if let Some(h) = self.find(&app.name) {
                     return front(h);
@@ -287,12 +483,7 @@ impl Apps {
                 run(&name, "")?;                       // a program by its file's name, a folder, a link
             }
         }
-        for _ in 0..40 {                               // its window, once it has one, in front
-            std::thread::sleep(Duration::from_millis(100));
-            if self.find(&name).or_else(|| self.titled(&name)).is_some_and(|h| front(h).is_ok() && stays(h)) {
-                break;
-            }
-        }
+        self.wait_and_front(&name, 40, 100, true);
         Ok(())
     }
 
@@ -404,6 +595,15 @@ fn stays(h: HWND) -> bool {
     let started = program(h);
     std::thread::sleep(STAYS);
     started != 0 && program(unsafe { GetForegroundWindow() }) == started
+}
+
+/// Restores a tray-hidden top-level window (`IsWindowVisible == false`) and brings it to the foreground.
+fn wake_hidden(h: HWND) -> Result<(), Error> {
+    unsafe {
+        let _ = ShowWindow(h, SW_SHOW);
+        let _ = ShowWindow(h, SW_RESTORE);
+    }
+    front(h)
 }
 
 /// A window brought to the front and given the focus. Windows lets a program do that only in some cases; when it

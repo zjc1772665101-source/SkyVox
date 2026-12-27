@@ -10,10 +10,10 @@
 use crate::asr::Failed;
 use crate::fbank::{FbankBank, OnlineFbank, NUM_MEL_BINS};
 use crate::gateway::Take;
-use crate::onnx::{floats, i32s, i64s, ElemType, ExecutionBackend, InputSpec, Inputs, Net};
+use crate::onnx::{floats, i32s, i64s, ElemType, ExecutionBackend, InputSpec, Net};
 use crate::words::{hotwords, polished};
 use ort::session::RunOptions;
-use ort::value::TensorRef;
+use ort::value::{DynValue, Tensor, TensorRef};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -121,25 +121,19 @@ impl ZipformerFiles {
     }
 }
 
-#[derive(Clone)]
-enum StateTensor {
-    F32 { shape: Vec<usize>, data: Vec<f32> },
-    I64 { shape: Vec<usize>, data: Vec<i64> },
-    I32 { shape: Vec<usize>, data: Vec<i32> },
-}
+// State inputs are read-only. A preview shares the current set until its first encoder step.
+type EncoderStates = Arc<[DynValue]>;
 
-impl StateTensor {
-    fn zeros_for(spec: &InputSpec) -> Result<Self, String> {
-        let shape: Vec<usize> = spec.shape.iter().map(|&d| if d <= 0 { 1 } else { d as usize }).collect();
-        let elems: usize = shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            .ok_or_else(|| format!("state tensor {} shape overflow: {:?}", spec.name, shape))?;
-        match spec.elem {
-            ElemType::F32 => Ok(Self::F32 { shape, data: vec![0.0; elems] }),
-            ElemType::I64 => Ok(Self::I64 { shape, data: vec![0; elems] }),
-            ElemType::I32 => Ok(Self::I32 { shape, data: vec![0; elems] }),
-            ElemType::Other => Err(format!("unsupported encoder state dtype for {}", spec.name)),
-        }
-    }
+fn zero_state(spec: &InputSpec) -> Result<DynValue, String> {
+    let shape: Vec<usize> = spec.shape.iter().map(|&d| d.max(1) as usize).collect();
+    let elems = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| format!("state tensor {} shape overflow: {:?}", spec.name, shape))?;
+    match spec.elem {
+        ElemType::F32 => Tensor::from_array((shape, vec![0f32; elems])).map(Tensor::into_dyn),
+        ElemType::I64 => Tensor::from_array((shape, vec![0i64; elems])).map(Tensor::into_dyn),
+        ElemType::I32 => Tensor::from_array((shape, vec![0i32; elems])).map(Tensor::into_dyn),
+        ElemType::Other => return Err(format!("unsupported encoder state dtype for {}", spec.name)),
+    }.map_err(|e| e.to_string())
 }
 
 /// Potential-based Aho-Corasick prefix trie for contextual hotword boosting (k2/sherpa-onnx style).
@@ -667,47 +661,27 @@ fn is_ascii_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
 }
 
+/// `needle` replaced ignoring ASCII case, where it stands as a word of its own.
 fn replace_ascii_bounded(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() {
+    let lower = haystack.to_lowercase();
+    if lower.len() != haystack.len() {               // lowercasing moved the offsets: they cannot be shared
         return haystack.to_string();
     }
-    let lower_hay = haystack.to_lowercase();
-    let lower_needle = needle.to_lowercase();
-    if !lower_hay.contains(&lower_needle) {
-        return haystack.to_string();
-    }
-    // Only safe when byte lengths match in ASCII; fallback on character offsets otherwise.
-    if lower_hay.len() != haystack.len() {
-        return haystack.to_string();
-    }
-    let mut result = String::with_capacity(haystack.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = lower_hay[cursor..].find(&lower_needle) {
-        let start = cursor + rel;
-        let end = start + lower_needle.len();
-        let left_ok = haystack[..start].chars().last().is_none_or(|c| !is_ascii_word_char(c));
-        let right_ok = haystack[end..].chars().next().is_none_or(|c| !is_ascii_word_char(c));
-        if left_ok && right_ok {
-            result.push_str(&haystack[cursor..start]);
-            result.push_str(replacement);
-            cursor = end;
-        } else {
-            let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
-            result.push_str(&haystack[cursor..start + step]);
-            cursor = start + step;
-        }
-    }
-    result.push_str(&haystack[cursor..]);
-    result
+    replace_bounded(haystack, &lower, &needle.to_lowercase(), replacement)
 }
 
 fn replace_word_bounded(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() || !haystack.contains(needle) {
+    replace_bounded(haystack, haystack, needle, replacement)
+}
+
+/// `haystack` with `needle`, as found in `searched` (the same text, byte for byte in place), replaced between word edges.
+fn replace_bounded(haystack: &str, searched: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || !searched.contains(needle) {
         return haystack.to_string();
     }
     let mut result = String::with_capacity(haystack.len());
     let mut cursor = 0usize;
-    while let Some(rel) = haystack[cursor..].find(needle) {
+    while let Some(rel) = searched[cursor..].find(needle) {
         let start = cursor + rel;
         let end = start + needle.len();
         let left_ok = haystack[..start].chars().last().is_none_or(|c| !is_ascii_word_char(c));
@@ -728,13 +702,9 @@ fn replace_word_bounded(haystack: &str, needle: &str, replacement: &str) -> Stri
 
 enum EncoderKind {
     Streaming {
-        input_names: Vec<String>,
-        output_specs: Vec<InputSpec>,
-        init_states: Vec<StateTensor>,
+        init_states: EncoderStates,
     },
     Offline {
-        x_name: String,
-        x_lens_name: String,
         x_lens_elem: ElemType,
         out_name: String,
         out_lens_spec: Option<InputSpec>,
@@ -748,11 +718,8 @@ pub struct ZipformerAsr {
     joiner: Net,
     fbank_bank: Arc<FbankBank>,
     encoder_kind: EncoderKind,
-    decoder_input_name: String,
     decoder_input_elem: ElemType,
     decoder_output_name: String,
-    joiner_enc_name: String,
-    joiner_dec_name: String,
     joiner_output_name: String,
     pub decode_chunk_len: usize,
     pub chunk_frames: usize, // ONNX metadata `T` (0 for offline models)
@@ -816,20 +783,13 @@ impl ZipformerAsr {
                         enc_outputs.len()
                     ));
                 }
-                let mut init_states = Vec::with_capacity(enc_inputs.len() - 1);
-                for spec in &enc_inputs[1..] {
-                    init_states.push(StateTensor::zeros_for(spec)?);
+                for spec in &enc_outputs[1..] {
+                    if spec.elem == ElemType::Other {
+                        return Err(format!("unsupported encoder output dtype for {}", spec.name));
+                    }
                 }
-                let input_names = enc_inputs.into_iter().map(|s| s.name).collect();
-                (
-                    EncoderKind::Streaming {
-                        input_names,
-                        output_specs: enc_outputs,
-                        init_states,
-                    },
-                    decode_chunk_len,
-                    chunk_frames,
-                )
+                let init_states = enc_inputs[1..].iter().map(zero_state).collect::<Result<_, _>>()?;
+                (EncoderKind::Streaming { init_states }, decode_chunk_len, chunk_frames)
             }
             (None, None) => {
                 if enc_inputs.len() != 2 || enc_outputs.is_empty() {
@@ -872,8 +832,6 @@ impl ZipformerAsr {
                 };
                 (
                     EncoderKind::Offline {
-                        x_name: enc_inputs[0].name.clone(),
-                        x_lens_name: enc_inputs[1].name.clone(),
                         x_lens_elem: enc_inputs[1].elem,
                         out_name: enc_outputs[0].name.clone(),
                         out_lens_spec,
@@ -933,11 +891,8 @@ impl ZipformerAsr {
             joiner,
             fbank_bank: Arc::new(FbankBank::new()),
             encoder_kind,
-            decoder_input_name: dec_inputs[0].name.clone(),
             decoder_input_elem: dec_inputs[0].elem,
             decoder_output_name: dec_outputs[0].name.clone(),
-            joiner_enc_name: join_inputs[0].name.clone(),
-            joiner_dec_name: join_inputs[1].name.clone(),
             joiner_output_name: join_outputs[0].name.clone(),
             decode_chunk_len,
             chunk_frames,
@@ -1010,71 +965,26 @@ impl ZipformerAsr {
     fn run_encoder(
         &self,
         chunk_feats: &[f32],
-        states: &mut [StateTensor],
+        states: &mut EncoderStates,
         stop: Option<&Arc<RunOptions>>,
     ) -> Result<(Vec<f32>, usize, usize), String> {
-        let EncoderKind::Streaming {
-            input_names,
-            output_specs,
-            ..
-        } = &self.encoder_kind
-        else {
-            return Err("run_encoder called on an offline Zipformer2 model".into());
-        };
-        let e = |err: ort::Error| err.to_string();
-        let mut inputs: Inputs = Vec::with_capacity(1 + states.len());
-        let x = TensorRef::from_array_view(([1usize, self.chunk_frames, NUM_MEL_BINS], chunk_feats)).map_err(e)?;
-        inputs.push((input_names[0].clone().into(), x.into()));
-        for (name, st) in input_names[1..].iter().zip(states.iter()) {
-            let val = match st {
-                StateTensor::F32 { shape, data } => {
-                    TensorRef::from_array_view((shape.as_slice(), data.as_slice())).map_err(e)?.into()
-                }
-                StateTensor::I64 { shape, data } => {
-                    TensorRef::from_array_view((shape.as_slice(), data.as_slice())).map_err(e)?.into()
-                }
-                StateTensor::I32 { shape, data } => {
-                    TensorRef::from_array_view((shape.as_slice(), data.as_slice())).map_err(e)?.into()
-                }
-            };
-            inputs.push((name.clone().into(), val));
-        }
-
-        let (enc_out, num_frames, enc_dim, next_states) = self.encoder.run(inputs, stop, |out| {
-            let (enc_shape, enc_data) = floats(out, &output_specs[0].name)?;
-            if enc_shape.len() != 3 {
-                return Err(format!("unexpected encoder_out shape: {:?}", enc_shape));
-            }
-            let num_frames = enc_shape[1];
-            let enc_dim = enc_shape[2];
-            let enc_vec = enc_data.to_vec();
-
-            let mut updated = Vec::with_capacity(output_specs.len() - 1);
-            for spec in &output_specs[1..] {
-                let st = match spec.elem {
-                    ElemType::F32 => {
-                        let (shape, data) = floats(out, &spec.name)?;
-                        StateTensor::F32 { shape, data: data.to_vec() }
-                    }
-                    ElemType::I64 => {
-                        let (shape, data) = i64s(out, &spec.name)?;
-                        StateTensor::I64 { shape, data: data.to_vec() }
-                    }
-                    ElemType::I32 => {
-                        let (shape, data) = i32s(out, &spec.name)?;
-                        StateTensor::I32 { shape, data: data.to_vec() }
-                    }
-                    ElemType::Other => return Err(format!("unsupported encoder output dtype for {}", spec.name)),
-                };
-                updated.push(st);
-            }
-            Ok((enc_vec, num_frames, enc_dim, updated))
+        let x = TensorRef::from_array_view(([1usize, self.chunk_frames, NUM_MEL_BINS], chunk_feats))
+            .map_err(|e| e.to_string())?;
+        let mut inputs = Vec::with_capacity(1 + states.len());
+        inputs.push(ort::session::SessionInputValue::from(x));
+        inputs.extend(states.iter().map(ort::session::SessionInputValue::from));
+        // Zipformer exposes features first, then the recurrent tensors in the next call's input order.
+        let (features, next) = self.encoder.run_inputs(inputs.as_slice().into(), stop, |out| {
+            if out.len() != inputs.len() { return Err("unexpected streaming encoder output count".into()); }
+            let mut values = out.into_iter().map(|(_, v)| v);
+            let enc = values.next().ok_or("missing encoder output")?;
+            let (shape, data) = enc.try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+            if shape.len() != 3 { return Err(format!("unexpected encoder_out shape: {shape:?}")); }
+            Ok(((data.to_vec(), shape[1] as usize, shape[2] as usize), values.collect()))
         })?;
-
-        for (slot, next) in states.iter_mut().zip(next_states) {
-            *slot = next;
-        }
-        Ok((enc_out, num_frames, enc_dim))
+        drop(inputs);
+        *states = next;
+        Ok(features)
     }
 
     fn run_offline_encoder(
@@ -1085,8 +995,6 @@ impl ZipformerAsr {
         stop: Option<&Arc<RunOptions>>,
     ) -> Result<(Vec<f32>, usize, usize), String> {
         let EncoderKind::Offline {
-            x_name,
-            x_lens_name,
             x_lens_elem,
             out_name,
             out_lens_spec,
@@ -1103,13 +1011,8 @@ impl ZipformerAsr {
             ElemType::I64 => TensorRef::from_array_view(([1usize], len_i64.as_slice())).map_err(e)?.into(),
             other => return Err(format!("unsupported offline encoder x_lens dtype {other:?}")),
         };
-        let inputs: Inputs = vec![
-            (x_name.clone().into(), x.into()),
-            (x_lens_name.clone().into(), x_lens_val),
-        ];
-
-        self.encoder.run(inputs, stop, |out| {
-            let (enc_shape, enc_data) = floats(out, out_name)?;
+        self.encoder.run_inputs([x.into(), x_lens_val].into(), stop, |out| {
+            let (enc_shape, enc_data) = floats(&out, out_name)?;
             if enc_shape.len() != 3 {
                 return Err(format!("unexpected offline encoder_out shape: {:?}", enc_shape));
             }
@@ -1119,11 +1022,11 @@ impl ZipformerAsr {
                 Some(spec) => {
                     let raw_len: i64 = match spec.elem {
                         ElemType::I32 => {
-                            let (_, data) = i32s(out, &spec.name)?;
+                            let (_, data) = i32s(&out, &spec.name)?;
                             *data.first().ok_or("empty encoder_out_lens")? as i64
                         }
                         ElemType::I64 => {
-                            let (_, data) = i64s(out, &spec.name)?;
+                            let (_, data) = i64s(&out, &spec.name)?;
                             *data.first().ok_or("empty encoder_out_lens")?
                         }
                         other => return Err(format!("unsupported encoder_out_lens dtype {other:?}")),
@@ -1145,20 +1048,16 @@ impl ZipformerAsr {
         let e = |err: ort::Error| err.to_string();
         let shape = [1usize, self.context_size];
         let ctx_i32: Vec<i32>;
-        let inputs: Inputs = match self.decoder_input_elem {
-            ElemType::I64 => {
-                let t = TensorRef::from_array_view((shape, ctx)).map_err(e)?;
-                vec![(self.decoder_input_name.clone().into(), t.into())]
-            }
+        let input = match self.decoder_input_elem {
+            ElemType::I64 => TensorRef::from_array_view((shape, ctx)).map_err(e)?.into(),
             ElemType::I32 => {
                 ctx_i32 = ctx.iter().map(|&v| v as i32).collect();
-                let t = TensorRef::from_array_view((shape, ctx_i32.as_slice())).map_err(e)?;
-                vec![(self.decoder_input_name.clone().into(), t.into())]
+                TensorRef::from_array_view((shape, ctx_i32.as_slice())).map_err(e)?.into()
             }
             other => return Err(format!("unsupported decoder input dtype {other:?}")),
         };
-        self.decoder.run(inputs, stop, |out| {
-            let (_, data) = floats(out, &self.decoder_output_name)?;
+        self.decoder.run_inputs([input].into(), stop, |out| {
+            let (_, data) = floats(&out, &self.decoder_output_name)?;
             Ok(data.to_vec())
         })
     }
@@ -1173,11 +1072,7 @@ impl ZipformerAsr {
         let e = |err: ort::Error| err.to_string();
         let enc_t = TensorRef::from_array_view(([1usize, enc_frame.len()], enc_frame)).map_err(e)?;
         let dec_t = TensorRef::from_array_view(([1usize, dec_out.len()], dec_out)).map_err(e)?;
-        let inputs: Inputs = vec![
-            (self.joiner_enc_name.clone().into(), enc_t.into()),
-            (self.joiner_dec_name.clone().into(), dec_t.into()),
-        ];
-        self.joiner.run(inputs, stop, |out| {
+        self.joiner.run_inputs([enc_t.into(), dec_t.into()].into(), stop, |out| {
             let tensor = out.get(self.joiner_output_name.as_str()).ok_or("missing joiner output")?;
             let (_, data) = tensor.try_extract_tensor::<f32>().map_err(e)?;
             if data.is_empty() { return Err("empty joiner output".into()); }
@@ -1256,19 +1151,9 @@ fn top_k_log_probs(logits: &[f32], blank_id: usize, top: &mut Vec<(usize, f32)>)
     let k = TOP_K_EXPAND;
     top.clear();
     let mut max_v = f32::NEG_INFINITY;
-    for &v in logits {
-        if v > max_v {
-            max_v = v;
-        }
-    }
-    let mut sum_exp = 0.0f32;
-    for &v in logits {
-        sum_exp += (v - max_v).exp();
-    }
-    let lse = max_v + sum_exp.ln();
-
     // Maintain a tiny sorted buffer of length <= k without sorting the entire 5000-element vocab.
     for (id, &v) in logits.iter().enumerate() {
+        if v > max_v { max_v = v; }
         if top.len() < k || v > top[k - 1].1 {
             let pos = top.iter().position(|&(_, s)| v > s).unwrap_or(top.len());
             top.insert(pos, (id, v));
@@ -1277,6 +1162,8 @@ fn top_k_log_probs(logits: &[f32], blank_id: usize, top: &mut Vec<(usize, f32)>)
             }
         }
     }
+    let sum_exp: f32 = logits.iter().map(|&v| (v - max_v).exp()).sum();
+    let lse = max_v + sum_exp.ln();
     for (_, score) in top.iter_mut() { *score -= lse; }
     if !top.iter().any(|&(id, _)| id == blank_id) {
         if let Some(&bv) = logits.get(blank_id) {
@@ -1337,63 +1224,56 @@ fn decode_encoder_frames(
         }
         DecoderState::Beam { hyps } => {
             let trie = trie.ok_or("beam state requires hotword trie")?;
-            let mut top = Vec::with_capacity(TOP_K_EXPAND + 1);
-            let mut merged: HashMap<Vec<i64>, (f32, usize, Option<usize>)> =
-                HashMap::with_capacity(BEAM_SIZE * (TOP_K_EXPAND + 1));
-            let mut ranked = Vec::with_capacity(merged.capacity());
+            let mut tops = [(); BEAM_SIZE].map(|_| Vec::with_capacity(TOP_K_EXPAND + 1));
+            let mut ranked = Vec::with_capacity(BEAM_SIZE * (TOP_K_EXPAND + 1));
             let mut next_hyps = Vec::with_capacity(BEAM_SIZE);
             for k in 0..num_frames {
                 check_cancel()?;
                 let cur_enc = &enc_out[k * enc_dim..(k + 1) * enc_dim];
 
-                // Retain a blank transition's shared decoder output only if it survives pruning.
+                // Histories are unique, so the only collision is an extension equal to an
+                // existing history's blank transition. Materialize histories only after pruning.
+                let mut blanks = [f32::NEG_INFINITY; BEAM_SIZE];
                 for (index, hyp) in hyps.iter().enumerate() {
-                    m.run_joiner(cur_enc, &hyp.decoder_out, Some(stop), |logits| {
-                        top_k_log_probs(logits, blank_id, &mut top)
-                    })?;
-                    for &(tok, lp) in &top {
+                    // The transducer decoder sees only the last context_size tokens.
+                    let context = |h: &Hyp| h.ys.len() - m.context_size;
+                    let same = hyps[..index].iter().position(|h| h.ys[context(h)..] == hyp.ys[context(hyp)..]);
+                    if same.is_none() {
+                        m.run_joiner(cur_enc, &hyp.decoder_out, Some(stop), |logits| {
+                            top_k_log_probs(logits, blank_id, &mut tops[index])
+                        })?;
+                    }
+                    for &(tok, lp) in &tops[same.unwrap_or(index)] {
+                        let score = hyp.log_prob + lp;
                         if tok == blank_id {
-                            let score = hyp.log_prob + lp;
-                            merged
-                                .entry(hyp.ys.clone())
-                                .and_modify(|entry| {
-                                    entry.0 = log_add(entry.0, score);
-                                    if entry.2.is_none() {
-                                        entry.2 = Some(index);
-                                    }
-                                })
-                                .or_insert((score, hyp.ctx_state, Some(index)));
+                            blanks[index] = log_add(blanks[index], score);
+                            continue;
+                        }
+                        let (delta, state) = trie.forward_one_step(hyp.ctx_state, tok);
+                        let token = tok as i64;
+                        if let Some(j) = hyps.iter().position(|h| h.ys.len() == hyp.ys.len() + 1
+                            && h.ys.last() == Some(&token) && h.ys.starts_with(&hyp.ys)) {
+                            blanks[j] = log_add(blanks[j], score + delta);
                         } else {
-                            let (ctx_delta, next_ctx) = trie.forward_one_step(hyp.ctx_state, tok);
-                            let score = hyp.log_prob + lp + ctx_delta;
-                            let mut next_ys = Vec::with_capacity(hyp.ys.len() + 1);
-                            next_ys.extend_from_slice(&hyp.ys);
-                            next_ys.push(tok as i64);
-                            merged
-                                .entry(next_ys)
-                                .and_modify(|entry| {
-                                    if score > entry.0 {
-                                        entry.1 = next_ctx;
-                                    }
-                                    entry.0 = log_add(entry.0, score);
-                                })
-                                .or_insert((score, next_ctx, None));
+                            ranked.push((index, score + delta, state, Some(token)));
                         }
                     }
                 }
 
-                ranked.extend(merged.drain().map(|(ys, (score, state, dec))| (ys, score, state, dec)));
+                ranked.extend(hyps.iter().enumerate().map(|(i, h)| (i, blanks[i], h.ctx_state, None)));
                 ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
                 ranked.truncate(BEAM_SIZE);
 
-                for (ys, log_prob, ctx_state, cached_dec) in ranked.drain(..) {
-                    let decoder_out = match cached_dec {
-                        Some(index) => hyps[index].decoder_out.clone(),
-                        None => {
-                            check_cancel()?;
-                            let ctx = &ys[ys.len() - m.context_size..];
-                            Arc::from(m.run_decoder(ctx, Some(stop))?)
-                        }
+                for (index, log_prob, ctx_state, token) in ranked.drain(..) {
+                    let parent = &hyps[index];
+                    let mut ys = Vec::with_capacity(parent.ys.len() + 1);
+                    ys.extend_from_slice(&parent.ys);
+                    let decoder_out = if let Some(token) = token {
+                        check_cancel()?;
+                        ys.push(token);
+                        Arc::from(m.run_decoder(&ys[ys.len() - m.context_size..], Some(stop))?)
+                    } else {
+                        parent.decoder_out.clone()
                     };
                     next_hyps.push(Hyp {
                         ys,
@@ -1413,52 +1293,47 @@ fn decode_encoder_frames(
 struct StreamState {
     chunk_buf: Vec<f32>,
     next_frame: usize,
-    encoder_states: Vec<StateTensor>,
+    encoder_states: EncoderStates,
     decoder_state: DecoderState,
     chunks_run: usize,
 }
 
-struct StreamingZipformerSpoken {
+/// One utterance. Only the streaming encoder has state to advance on partial results.
+pub struct ZipformerSpoken {
     model: Arc<ZipformerAsr>,
     words: Vec<String>,
     trie: Option<HotwordTrie>,
     fbank: Mutex<OnlineFbank>,
-    pcm_bytes: AtomicUsize,
     next_frame: AtomicUsize,
     voided: AtomicU64,
     running: Mutex<Option<(u64, Arc<RunOptions>)>>,
-    state: Mutex<StreamState>,
+    state: Mutex<Option<StreamState>>,
 }
 
-impl StreamingZipformerSpoken {
-    fn new(model: Arc<ZipformerAsr>, context: &str, _language: &str) -> Result<Self, String> {
-        let init_states = match &model.encoder_kind {
-            EncoderKind::Streaming { init_states, .. } => init_states.clone(),
-            EncoderKind::Offline { .. } => {
-                return Err("StreamingZipformerSpoken requires a streaming Zipformer2 model".into());
-            }
-        };
+impl ZipformerSpoken {
+    pub fn new(model: Arc<ZipformerAsr>, context: &str, _language: &str) -> Result<Self, String> {
         let words = hotwords(context);
         let trie = if words.is_empty() {
             None
         } else {
             model.vocab.build_hotword_trie(&words, model.hotword_score)
         };
-        let use_beam = trie.is_some();
         let fbank = OnlineFbank::new(model.fbank_bank.clone());
-        let state = StreamState {
-            chunk_buf: Vec::with_capacity(model.chunk_frames * NUM_MEL_BINS),
-            next_frame: 0,
-            encoder_states: init_states,
-            decoder_state: DecoderState::new(&model, use_beam),
-            chunks_run: 0,
+        let state = match &model.encoder_kind {
+            EncoderKind::Streaming { init_states } => Some(StreamState {
+                chunk_buf: Vec::with_capacity(model.chunk_frames * NUM_MEL_BINS),
+                next_frame: 0,
+                encoder_states: init_states.clone(),
+                decoder_state: DecoderState::new(&model, trie.is_some()),
+                chunks_run: 0,
+            }),
+            EncoderKind::Offline { .. } => None,
         };
         Ok(Self {
             model,
             words,
             trie,
             fbank: Mutex::new(fbank),
-            pcm_bytes: AtomicUsize::new(0),
             next_frame: AtomicUsize::new(0),
             voided: AtomicU64::new(0),
             running: Mutex::new(None),
@@ -1482,7 +1357,7 @@ impl StreamingZipformerSpoken {
         &self,
         n: u64,
         chunk_feats: &[f32],
-        enc_states: &mut [StateTensor],
+        enc_states: &mut EncoderStates,
         dec_state: &mut DecoderState,
         stop: &Arc<RunOptions>,
     ) -> Result<(), String> {
@@ -1500,7 +1375,8 @@ impl StreamingZipformerSpoken {
         )
     }
 
-    fn decoding(&self, n: u64, st: &mut StreamState, last: bool, stop: &Arc<RunOptions>) -> Result<String, String> {
+    fn decode_stream(&self, n: u64, st: &mut StreamState, last: bool, stop: &Arc<RunOptions>) -> Result<String, String> {
+        self.check_cancelled(n)?;
         let m = &*self.model;
         let began = Instant::now();
         let mut chunks_this_call = 0usize;
@@ -1587,105 +1463,7 @@ impl StreamingZipformerSpoken {
         Ok(final_text)
     }
 
-    fn add(&self, pcm: &[u8]) {
-        let cur = self.pcm_bytes.load(Ordering::Relaxed);
-        let left = crate::gateway::MAX_PCM.saturating_sub(cur);
-        if left < 2 {
-            return;
-        }
-        let take = pcm.len().min(left) & !1;
-        if take == 0 {
-            return;
-        }
-        self.pcm_bytes.fetch_add(take, Ordering::Relaxed);
-        let mut fb = self.fbank.lock().unwrap_or_else(|p| p.into_inner());
-        fb.accept_pcm_bytes(&pcm[..take]);
-    }
-
-    fn due(&self) -> bool {
-        let ready = self.fbank.lock().unwrap_or_else(|p| p.into_inner()).num_frames_ready();
-        ready >= self.next_frame.load(Ordering::SeqCst) + self.model.chunk_frames
-    }
-
-    fn cancel(&self, n: u64) {
-        self.voided.fetch_max(n, Ordering::SeqCst);
-        if let Some((_, stop)) = self.running.lock().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|(k, _)| *k <= n) {
-            let _ = stop.terminate();
-        }
-    }
-
-    fn decode(&self, n: u64, last: bool) -> Result<String, Failed> {
-        if self.voided(n) {
-            return Err(Failed::Cancelled);
-        }
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let stop = Arc::new(RunOptions::new().map_err(|e| e.to_string())?);
-        *self.running.lock().unwrap_or_else(|p| p.into_inner()) = Some((n, stop.clone()));
-        if self.voided(n) {
-            return Err(Failed::Cancelled);
-        }
-        self.decoding(n, &mut st, last, &stop)
-            .map_err(|e| if self.voided(n) { Failed::Cancelled } else { Failed::Error(e) })
-    }
-}
-
-/// Offline (full-utterance bidirectional) Zipformer2 recognizer implementing `gateway::Take`.
-///
-/// - `on_lull()` and `due()` both return `false`: waits until the utterance ends to decode once
-///   with complete bidirectional acoustic context.
-/// - `add()` incrementally appends PCM and computes online Kaldi Fbank frames without blocking the
-///   gateway loop on ONNX inference.
-/// - `decode(n, true)` extracts the full Fbank sequence (including right-reflected tail frames and
-///   downsampling-aligned zero padding), runs the offline encoder once, then decodes with the
-///   shared decoder/joiner and `HotwordTrie` modified beam search + `polish_with_hotwords`.
-pub struct OfflineZipformerSpoken {
-    model: Arc<ZipformerAsr>,
-    words: Vec<String>,
-    trie: Option<HotwordTrie>,
-    fbank: Mutex<OnlineFbank>,
-    pcm_bytes: AtomicUsize,
-    voided: AtomicU64,
-    running: Mutex<Option<(u64, Arc<RunOptions>)>>,
-    decode_lock: Mutex<()>,
-}
-
-impl OfflineZipformerSpoken {
-    pub fn new(model: Arc<ZipformerAsr>, context: &str, _language: &str) -> Result<Self, String> {
-        if !model.is_offline() {
-            return Err("OfflineZipformerSpoken requires a non-streaming Zipformer2 model".into());
-        }
-        let words = hotwords(context);
-        let trie = if words.is_empty() {
-            None
-        } else {
-            model.vocab.build_hotword_trie(&words, model.hotword_score)
-        };
-        let fbank = OnlineFbank::new(model.fbank_bank.clone());
-        Ok(Self {
-            model,
-            words,
-            trie,
-            fbank: Mutex::new(fbank),
-            pcm_bytes: AtomicUsize::new(0),
-            voided: AtomicU64::new(0),
-            running: Mutex::new(None),
-            decode_lock: Mutex::new(()),
-        })
-    }
-
-    fn voided(&self, n: u64) -> bool {
-        self.voided.load(Ordering::SeqCst) >= n
-    }
-
-    fn check_cancelled(&self, n: u64) -> Result<(), String> {
-        if self.voided(n) {
-            Err("cancelled".into())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn decoding(&self, n: u64, stop: &Arc<RunOptions>) -> Result<String, String> {
+    fn decode_offline(&self, n: u64, stop: &Arc<RunOptions>) -> Result<String, String> {
         let m = &*self.model;
         let began = Instant::now();
         self.check_cancelled(n)?;
@@ -1732,28 +1510,20 @@ impl OfflineZipformerSpoken {
     }
 }
 
-impl Take for OfflineZipformerSpoken {
+impl Take for ZipformerSpoken {
     fn on_lull(&self) -> bool {
-        false
+        self.model.is_streaming()
     }
 
     fn add(&self, pcm: &[u8]) {
-        let cur = self.pcm_bytes.load(Ordering::Relaxed);
-        let left = crate::gateway::MAX_PCM.saturating_sub(cur);
-        if left < 2 {
-            return;
-        }
-        let take = pcm.len().min(left) & !1;
-        if take == 0 {
-            return;
-        }
-        self.pcm_bytes.fetch_add(take, Ordering::Relaxed);
         let mut fb = self.fbank.lock().unwrap_or_else(|p| p.into_inner());
-        fb.accept_pcm_bytes(&pcm[..take]);
+        let left = crate::gateway::MAX_PCM.saturating_sub(fb.num_samples() * 2);
+        fb.accept_pcm_bytes(&pcm[..pcm.len().min(left)]);
     }
 
     fn due(&self) -> bool {
-        false
+        self.model.is_streaming() && self.fbank.lock().unwrap_or_else(|p| p.into_inner()).num_frames_ready()
+            >= self.next_frame.load(Ordering::SeqCst) + self.model.chunk_frames
     }
 
     fn cancel(&self, n: u64) {
@@ -1767,77 +1537,37 @@ impl Take for OfflineZipformerSpoken {
         if self.voided(n) {
             return Err(Failed::Cancelled);
         }
-        if !last {
+        if !last && self.model.is_offline() {
             return Ok(String::new());
         }
-        let _guard = self.decode_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let stop = Arc::new(RunOptions::new().map_err(|e| e.to_string())?);
         *self.running.lock().unwrap_or_else(|p| p.into_inner()) = Some((n, stop.clone()));
-        if self.voided(n) {
-            return Err(Failed::Cancelled);
-        }
-        self.decoding(n, &stop)
-            .map_err(|e| if self.voided(n) { Failed::Cancelled } else { Failed::Error(e) })
+        let result = match state.as_mut() {
+            Some(st) => self.decode_stream(n, st, last, &stop),
+            None => self.decode_offline(n, &stop),
+        };
+        *self.running.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        result.map_err(|e| if self.voided(n) { Failed::Cancelled } else { Failed::Error(e) })
     }
 }
 
-enum ZipformerSpokenInner {
-    Streaming(StreamingZipformerSpoken),
-    Offline(OfflineZipformerSpoken),
-}
+/// Offline-only entry point for callers requiring bidirectional, final-only recognition.
+pub struct OfflineZipformerSpoken(ZipformerSpoken);
 
-/// Utterance recognizer backed by `ZipformerAsr`, implementing `gateway::Take`.
-///
-/// Automatically dispatches to streaming chunked decoding when `model.is_streaming()`, or to
-/// `OfflineZipformerSpoken` (full-utterance bidirectional decoding) when `model.is_offline()`.
-pub struct ZipformerSpoken(ZipformerSpokenInner);
-
-impl ZipformerSpoken {
+impl OfflineZipformerSpoken {
     pub fn new(model: Arc<ZipformerAsr>, context: &str, language: &str) -> Result<Self, String> {
-        match model.mode() {
-            ZipformerMode::Streaming => Ok(Self(ZipformerSpokenInner::Streaming(
-                StreamingZipformerSpoken::new(model, context, language)?,
-            ))),
-            ZipformerMode::Offline => Ok(Self(ZipformerSpokenInner::Offline(
-                OfflineZipformerSpoken::new(model, context, language)?,
-            ))),
+        if !model.is_offline() {
+            return Err("OfflineZipformerSpoken requires a non-streaming Zipformer2 model".into());
         }
+        ZipformerSpoken::new(model, context, language).map(Self)
     }
 }
 
-impl Take for ZipformerSpoken {
-    fn on_lull(&self) -> bool {
-        match &self.0 {
-            ZipformerSpokenInner::Streaming(_) => true,
-            ZipformerSpokenInner::Offline(off) => off.on_lull(),
-        }
-    }
-
-    fn add(&self, pcm: &[u8]) {
-        match &self.0 {
-            ZipformerSpokenInner::Streaming(s) => s.add(pcm),
-            ZipformerSpokenInner::Offline(off) => off.add(pcm),
-        }
-    }
-
-    fn due(&self) -> bool {
-        match &self.0 {
-            ZipformerSpokenInner::Streaming(s) => s.due(),
-            ZipformerSpokenInner::Offline(off) => off.due(),
-        }
-    }
-
-    fn cancel(&self, n: u64) {
-        match &self.0 {
-            ZipformerSpokenInner::Streaming(s) => s.cancel(n),
-            ZipformerSpokenInner::Offline(off) => off.cancel(n),
-        }
-    }
-
-    fn decode(&self, n: u64, last: bool) -> Result<String, Failed> {
-        match &self.0 {
-            ZipformerSpokenInner::Streaming(s) => s.decode(n, last),
-            ZipformerSpokenInner::Offline(off) => off.decode(n, last),
-        }
-    }
+impl Take for OfflineZipformerSpoken {
+    fn on_lull(&self) -> bool { self.0.on_lull() }
+    fn add(&self, pcm: &[u8]) { self.0.add(pcm) }
+    fn due(&self) -> bool { self.0.due() }
+    fn cancel(&self, n: u64) { self.0.cancel(n) }
+    fn decode(&self, n: u64, last: bool) -> Result<String, Failed> { self.0.decode(n, last) }
 }

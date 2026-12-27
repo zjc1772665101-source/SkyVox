@@ -8,9 +8,129 @@ use crate::motion::MouseGuard;
 use crate::wire::Json;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// A left, a top, a width and a height, in logical units.
 pub type Place = [f64; 4];
+
+/// Selectable visual skin persisted in `settings.json`.
+/// `Ascii` is the original default skin and remains completely unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiSkin {
+    #[default]
+    Ascii,
+    LiquidGlass,
+}
+
+static ACTIVE_SKIN: AtomicU8 = AtomicU8::new(0);
+static GLASS_OCEAN: AtomicBool = AtomicBool::new(true);
+
+impl UiSkin {
+    pub const ALL: [UiSkin; 2] = [UiSkin::Ascii, UiSkin::LiquidGlass];
+
+    pub const fn code(self) -> u8 {
+        match self {
+            UiSkin::Ascii => 0,
+            UiSkin::LiquidGlass => 1,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Self {
+        match code {
+            1 => UiSkin::LiquidGlass,
+            _ => UiSkin::Ascii,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            UiSkin::Ascii => "ascii",
+            UiSkin::LiquidGlass => "liquid-glass",
+        }
+    }
+
+    pub fn from_str_or_default(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "liquid-glass" | "liquid_glass" | "liquidglass" | "glass" => UiSkin::LiquidGlass,
+            _ => UiSkin::Ascii,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        let zh = lang::code() == "zh";
+        match (self, zh) {
+            (UiSkin::Ascii, true) => "ASCII",
+            (UiSkin::Ascii, false) => "ASCII",
+            (UiSkin::LiquidGlass, true) => "液态玻璃",
+            (UiSkin::LiquidGlass, false) => "Liquid Glass",
+        }
+    }
+}
+
+/// Returns the currently active process-wide UI skin (lock-free for secondary Win32 surfaces).
+pub fn active_skin() -> UiSkin {
+    UiSkin::from_code(ACTIVE_SKIN.load(Ordering::Acquire))
+}
+
+/// Updates the process-wide UI skin so all auxiliary windows (`panel`, `quick`, `ask`) stay in sync.
+pub fn set_active_skin(skin: UiSkin) {
+    ACTIVE_SKIN.store(skin.code(), Ordering::Release);
+}
+
+/// Returns whether the Liquid Glass ASCII ocean backdrop (sharks, boids fish, wake ripples) is enabled.
+pub fn glass_ocean_enabled() -> bool {
+    GLASS_OCEAN.load(Ordering::Acquire)
+}
+
+/// Updates the process-wide Liquid Glass ocean backdrop switch.
+pub fn set_glass_ocean_enabled(on: bool) {
+    GLASS_OCEAN.store(on, Ordering::Release);
+}
+
+/// Selectable interaction mode persisted in `settings.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InteractionModeSetting {
+    #[default]
+    Command,
+    Dictation,
+    Guide,
+}
+
+impl InteractionModeSetting {
+    pub const ALL: [InteractionModeSetting; 3] = [
+        InteractionModeSetting::Command,
+        InteractionModeSetting::Dictation,
+        InteractionModeSetting::Guide,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            InteractionModeSetting::Command => "command",
+            InteractionModeSetting::Dictation => "dictation",
+            InteractionModeSetting::Guide => "guide",
+        }
+    }
+
+    pub fn from_str_or_default(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dictation" | "dictate" | "voice-typing" => InteractionModeSetting::Dictation,
+            "guide" | "show" | "teach" | "readonly" => InteractionModeSetting::Guide,
+            _ => InteractionModeSetting::Command,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        let zh = lang::code() == "zh";
+        match (self, zh) {
+            (InteractionModeSetting::Command, true) => "命令",
+            (InteractionModeSetting::Command, false) => "Command",
+            (InteractionModeSetting::Dictation, true) => "听写",
+            (InteractionModeSetting::Dictation, false) => "Dictation",
+            (InteractionModeSetting::Guide, true) => "指路",
+            (InteractionModeSetting::Guide, false) => "Guide",
+        }
+    }
+}
 
 /// Selectable speech-recognition (ASR) backend persisted in `settings.json`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -241,9 +361,9 @@ pub fn custom_stt_summary(url: &str, model: &str, key: &str) -> String {
     let url = url.trim();
     if url.is_empty() {
         return if zh {
-            "未配置自定义 API，点击填写地址 / 模型 / Key".into()
+            "尚未配置，点击上方按钮填写接口、模型和密钥".into()
         } else {
-            "Custom API not set — click to configure URL / model / key".into()
+            "Select the button above to configure the endpoint, model and key".into()
         };
     }
     let host = url
@@ -274,7 +394,7 @@ pub struct Settings {
     pub place: Option<Place>,
     /// Global shortcuts. The always_listen binding is independent of the root boolean.
     pub hotkeys: HotkeyConfig,
-    /// Mouse guard sensitivity policy: `"relaxed"` (default), `"click_only"`, or `"strict"`.
+    /// Mouse guard sensitivity policy: `"coexist"` (default), `"click_only"`, `"relaxed"`, or `"strict"`.
     pub mouse_guard: MouseGuard,
     /// Whether the top Dynamic Island capsule is shown; None defaults to true.
     pub island: Option<bool>,
@@ -292,6 +412,20 @@ pub struct Settings {
     pub qwen_idle_policy: QwenIdlePolicy,
     /// Inactivity timeout in minutes before Qwen3 idle VRAM release triggers (default 5).
     pub qwen_idle_mins: u16,
+    /// Visual skin (`"ascii"` default, or `"liquid-glass"`).
+    pub skin: UiSkin,
+    /// Whether the Liquid Glass skin renders the ASCII ocean backdrop (sharks + fish school + ripples).
+    pub glass_ocean: bool,
+    /// Pre-encode privacy blackout & password redaction switch (default `true`).
+    pub privacy_blackout: bool,
+    /// Keep screenshots in memory only (default `false`).
+    pub no_shots: bool,
+    /// Soft synthesized PCM earcon feedback switch (default `true`).
+    pub earcons_enabled: bool,
+    /// Zero-VRAM Windows SAPI5 spoken brief feedback switch (default `false`).
+    pub tts_enabled: bool,
+    /// Active interaction mode (`"command"` | `"dictation"` | `"guide"`, default `Command`).
+    pub interaction_mode: InteractionModeSetting,
 }
 
 impl Settings {
@@ -358,6 +492,19 @@ impl Settings {
             .and_then(|n| u16::try_from(n).ok())
             .filter(|&n| (1..=120).contains(&n))
             .unwrap_or(DEFAULT_QWEN_IDLE_MINS);
+        let skin = v["skin"]
+            .as_str()
+            .map(UiSkin::from_str_or_default)
+            .unwrap_or_default();
+        let glass_ocean = v["glass_ocean"].as_bool().unwrap_or(true);
+        let privacy_blackout = v["privacy_blackout"].as_bool().unwrap_or(true);
+        let no_shots = v["no_shots"].as_bool().unwrap_or(false);
+        let earcons_enabled = v["earcons_enabled"].as_bool().unwrap_or(true);
+        let tts_enabled = v["tts_enabled"].as_bool().unwrap_or(false);
+        let interaction_mode = v["interaction_mode"]
+            .as_str()
+            .map(InteractionModeSetting::from_str_or_default)
+            .unwrap_or_default();
         Settings {
             trigger: if trigger.is_empty() { vec![RIGHT_CTRL] } else { trigger },
             always: v["always_listen"].as_bool(),
@@ -373,6 +520,13 @@ impl Settings {
             custom_stt_key,
             qwen_idle_policy,
             qwen_idle_mins,
+            skin,
+            glass_ocean,
+            privacy_blackout,
+            no_shots,
+            earcons_enabled,
+            tts_enabled,
+            interaction_mode,
         }
     }
 
@@ -421,6 +575,13 @@ impl Settings {
         out.insert("asr_backend".into(), json!(self.asr_backend.as_str()));
         out.insert("qwen_idle_policy".into(), json!(self.qwen_idle_policy.as_str()));
         out.insert("qwen_idle_mins".into(), json!(self.qwen_idle_mins));
+        out.insert("skin".into(), json!(self.skin.as_str()));
+        out.insert("glass_ocean".into(), json!(self.glass_ocean));
+        out.insert("privacy_blackout".into(), json!(self.privacy_blackout));
+        out.insert("no_shots".into(), json!(self.no_shots));
+        out.insert("earcons_enabled".into(), json!(self.earcons_enabled));
+        out.insert("tts_enabled".into(), json!(self.tts_enabled));
+        out.insert("interaction_mode".into(), json!(self.interaction_mode.as_str()));
         if !self.custom_stt_url.trim().is_empty() {
             out.insert("custom_stt_url".into(), json!(self.custom_stt_url.trim()));
         }
@@ -446,6 +607,16 @@ impl Settings {
     /// Whether the top Dynamic Island capsule is enabled (defaults to true until hidden by the user).
     pub fn shows_island(&self) -> bool {
         self.island.unwrap_or(true)
+    }
+
+    /// Builds the live [`crate::privacy::PrivacyPolicy`] synchronized with Wave A desktop capture.
+    pub fn privacy_policy(&self) -> crate::privacy::PrivacyPolicy {
+        crate::privacy::PrivacyPolicy {
+            blackout_enabled: self.privacy_blackout,
+            redact_passwords: self.privacy_blackout,
+            no_shots: self.no_shots,
+            custom_exclusions: Vec::new(),
+        }
     }
 
     pub fn load(file: &Path) -> Settings {
@@ -505,5 +676,17 @@ mod tests {
         assert!(asr_model_ready_in(AsrBackend::Qwen3Torch, Some(&install), &hf, false));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn glass_ocean_defaults_on_and_round_trips() {
+        let def = Settings::of(&Value::Null);
+        assert!(def.glass_ocean);
+        let mut s = def.clone();
+        s.skin = UiSkin::LiquidGlass;
+        s.glass_ocean = false;
+        let round = Settings::of(&s.json());
+        assert_eq!(round.skin, UiSkin::LiquidGlass);
+        assert!(!round.glass_ocean);
     }
 }

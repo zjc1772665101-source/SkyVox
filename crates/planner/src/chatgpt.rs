@@ -10,15 +10,15 @@
 //! they came, each call answered with what became of it, and the screenshot after the action in a user message of its
 //! own. A reply with no call is the model's last word to the user. The rest is every hosted planner's (hosted).
 
-use crate::brief::{closer, draw, folded, identity, shortcuts_said, int_of, number, open_app, open_app_tool, own_tools, point_at,
-                   stay_quiet_tool, wait_seconds, Failed, Machine, Tool, ALONGSIDE_TEXT, BATCH_TEXT, COLLAPSED,
-                   LOOK_FIRST, SPEECH_TEXT, WATCH_TEXT};
+use crate::brief::{closer, draw, folded, identity, shortcuts_said, int_of, number, open_app, open_app_tool, own_tools,
+                   point_at, stay_quiet_tool, wait_seconds, Failed, ImageBudget, Machine, TextPlanRequest, Tool,
+                   ALONGSIDE_TEXT, BATCH_TEXT, COLLAPSED, LOOK_FIRST, SPEECH_TEXT, TEXT_FAST_PATH_SYSTEM, WATCH_TEXT};
 use crate::brief::as_action;
 use crate::hosted::{decided, Context, Exchange, Format, ReadsActs, Settings, ToolCall};
 use kalino_agent_core::action::MOST_NOTCHES;
 use kalino_base::protocol::{named_as, Decision, Json, Observation, Step};
 use kalino_base::{keys, py};
-use kalino_models::reply::{Asked, Client, Error, Piece, Reply, LEAST};
+use kalino_models::reply::{image_payload_bytes, Asked, Client, Error, Piece, Reply, LEAST};
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -508,6 +508,24 @@ fn collapsed(items: &[Value]) -> Vec<Value> {
     }).collect()
 }
 
+/// Counts actual encoded image bytes and image count in an exchange's user & between messages (including zoom crops).
+fn exchange_images(t: &Exchange) -> (usize, usize) {
+    if t.collapsed {
+        return (0, 0);
+    }
+    let (ub, uc) = image_payload_bytes(&Value::Array(t.user.clone()));
+    let (bb, bc) = image_payload_bytes(&Value::Array(t.between.clone()));
+    (ub + bb, uc + bc)
+}
+
+fn collapse_exchange(t: &mut Exchange) {
+    if !t.collapsed {
+        t.user = collapsed(&t.user);
+        t.between = collapsed(&t.between);
+        t.collapsed = true;
+    }
+}
+
 /// The ChatGPT plan's Responses API, and any chat API: with Settings.act, an act call takes 1 to `most` actions. A
 /// plan's replies are read with an act click's name needed (`names`) until the conversation it asks with holds the
 /// answer that one lacked it (told_unnamed, before_asking): from then on in that conversation, such a click runs; one
@@ -665,6 +683,18 @@ impl Format for ChatGPT {
         client.send(&a, None, None)
     }
 
+    /// Zero-image, tool-free text fast path: 0 screenshots, 0 desktop tool declarations, no dummy black image.
+    fn text_request(&self, _c: &Context, req: &TextPlanRequest) -> Option<Asked> {
+        let sys = if req.system.trim().is_empty() { TEXT_FAST_PATH_SYSTEM } else { req.system.trim() };
+        let effort = if req.effort.is_empty() || req.effort == "off" { LEAST } else { req.effort.as_str() };
+        let mut a = Asked::new();
+        a.insert("instructions".into(), json!(sys));
+        a.insert("items".into(), json!([user(vec![text(&req.user_text())])]));
+        a.insert("tools".into(), json!([]));
+        a.insert("effort".into(), json!(effort));
+        Some(a)
+    }
+
     /// With act, each of its actions as soon as it is whole (ActReader).
     fn act_reader(&self, s: &Settings, sx: f64, sy: f64, width: f64, height: f64) -> Option<Box<dyn ReadsActs>> {
         s.act.then(|| Box::new(ActReader::new(self.most, self.names(), (sx, sy, width, height))) as Box<dyn ReadsActs>)
@@ -672,13 +702,37 @@ impl Format for ChatGPT {
 
     /// For good, as folding only grows: the screenshots go out of memory too.
     fn collapse(&self, s: &Settings, turns: &mut [Exchange]) {
+        self.collapse_budget(s, turns, &ImageBudget::legacy());
+    }
+
+    /// Budget-aware collapsing: counts actual images per turn (including zoom crops in `between`) and enforces
+    /// compact image-count and historical image-byte budgets without collapsing the current turn's screenshot.
+    fn collapse_budget(&self, s: &Settings, turns: &mut [Exchange], budget: &ImageBudget) {
+        if turns.is_empty() {
+            return;
+        }
         let gone = turns.iter().filter(|t| t.collapsed).count();
-        let upto = folded(&vec![1; turns.len() + 1], gone, s.image_max, s.fold, 0);
+        let mut counts: Vec<usize> = turns.iter().map(|t| exchange_images(t).1.max(1)).collect();
+        counts.push(1);
+        let keep = if budget.max_images > 0 { s.image_max.min(budget.max_images) } else { s.image_max }.max(1);
+        let fold = s.fold.min((keep / 2).max(1)).max(1);
+        let upto = folded(&counts, gone, keep, fold, budget.max_images);
         let end = upto.min(turns.len());
         for t in turns[gone.min(end)..end].iter_mut() {
-            t.user = collapsed(&t.user);
-            t.between = collapsed(&t.between);
-            t.collapsed = true;
+            collapse_exchange(t);
+        }
+        if budget.max_history_image_bytes > 0 {
+            let mut total_hist_bytes: usize = turns.iter().map(|t| exchange_images(t).0).sum();
+            for t in turns.iter_mut() {
+                if total_hist_bytes <= budget.max_history_image_bytes {
+                    break;
+                }
+                if !t.collapsed {
+                    let (bytes, _) = exchange_images(t);
+                    collapse_exchange(t);
+                    total_hist_bytes = total_hist_bytes.saturating_sub(bytes);
+                }
+            }
         }
     }
 }
@@ -821,11 +875,11 @@ impl ActReader {
     }
 
     /// Action `text` (the JSON of the reply's next one), the `k`th of its call: its step, none for one that makes no
-    /// step, or why not.
+    /// step, or why not. Rejects partial or non-object JSON strictly before dispatch.
     fn action(&mut self, k: usize, text: &str) -> Option<Result<Step, String>> {
-        let item: Value = match serde_json::from_str(text) {
-            Ok(v) => v,
-            Err(_) => return Some(Err(format!("Action {k} of this call is not a JSON object"))),
+        let item: Value = match serde_json::from_str::<Value>(text) {
+            Ok(v) if v.is_object() => v,
+            _ => return Some(Err(format!("Action {k} of this call is not a JSON object"))),
         };
         let (name, args) = match act_item(k, &item, self.names) {
             Ok(got) => got,

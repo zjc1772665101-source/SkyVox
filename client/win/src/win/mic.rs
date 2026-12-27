@@ -10,7 +10,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 
 const PIECE: usize = 3200;          // 0.1 s (1600 samples * 2 bytes)
 const LOOK: Duration = Duration::from_millis(10);
@@ -65,6 +65,25 @@ fn reg_sz(subkey: &str, value: &str) -> Option<String> {
     }
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+pub(super) fn reg_dword(subkey: &str, value: &str) -> Option<u32> {
+    let sub = HSTRING::from(subkey);
+    let val = HSTRING::from(value);
+    let mut out = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut out as *mut _ as *mut _),
+            Some(&mut size),
+        )
+    };
+    (err.0 == 0).then_some(out)
 }
 
 pub(super) fn friendly_name(flow: &str, id: &str) -> String {

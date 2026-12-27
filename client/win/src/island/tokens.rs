@@ -149,3 +149,128 @@ pub const MIN_FRAME_INTERVAL: f64 = 1.0 / MAX_FPS;
 pub fn capsule_radius(height: f64) -> f64 {
     (height * 0.5).min(30.0).max(2.0)
 }
+
+/// Converged design tokens for the Liquid Glass skin, adapted from Duoasa's
+/// `Liquid-Glass-Design-Spec` (`tokens.json`, `liquid-glass.md`, `components.md`).
+pub mod glass {
+    use super::Rgb;
+
+    // Luminous Pastels semantic palette for dark glass surfaces (no harsh neon, no AI-slop purple).
+    pub const ACCENT_BLUE: Rgb = (0x5C, 0x94, 0xFA);      // #5C94FA
+    pub const ACCENT_EMERALD: Rgb = (0x4C, 0xDB, 0x90);   // #4CDB90
+    pub const ACCENT_EMERALD_SOLID: Rgb = (0x29, 0xB8, 0x6B); // #29B86B
+    pub const ACCENT_AMBER: Rgb = (0xFA, 0xBE, 0x52);     // #FABE52
+    pub const ACCENT_VIOLET: Rgb = (0xAD, 0x8F, 0xFF);    // #AD8FFF
+    pub const ACCENT_CYAN: Rgb = (0x52, 0xD1, 0xEB);      // #52D1EB
+    pub const ACCENT_CORAL: Rgb = (0xFF, 0x7A, 0x75);     // #FF7A75
+
+    // Dark glass ink scale (`tokens.json` darkInk.*).
+    pub const INK_PRIMARY: Rgb = (255, 255, 255);
+    pub const INK_PRIMARY_ALPHA: f64 = 0.96;
+    pub const INK_SECONDARY_ALPHA: f64 = 0.66;
+    pub const INK_TERTIARY_ALPHA: f64 = 0.48;
+    pub const INK_ON_PRIMARY_BTN: Rgb = (0x0F, 0x0F, 0x0F);
+    pub const INK_ON_PRIMARY_BTN_DISABLED: Rgb = (0x42, 0x42, 0x42);
+
+    // Dark tinted optical glass shell & single-layer inset surfaces (No glass-on-glass).
+    pub const SHELL_BASE: Rgb = (10, 12, 16);
+    pub const SHELL_TOP_TINT: Rgb = (6, 8, 12);
+    pub const SHELL_BOTTOM_TINT: Rgb = (14, 18, 24);
+    // Keep the last row legible and ease into a clear lower edge.
+    pub const PANEL_TINT: [(f64, Rgb, f64); 9] = [
+        (0.00, (0, 0, 0), 0.99),
+        (0.14, (2, 4, 7), 0.96),
+        (0.32, (3, 6, 10), 0.76),
+        (0.55, (3, 8, 13), 0.57),
+        (0.80, (3, 7, 13), 0.52),
+        (0.91, (3, 7, 12), 0.51),
+        (0.95, (3, 7, 12), 0.45),
+        (0.985, (3, 8, 15), 0.19),
+        (1.00, (3, 8, 15), 0.09),
+    ];
+    pub const PILL_TINT: [(f64, Rgb, f64); 4] = [
+        (0.00, (0, 0, 0), 0.91),
+        (0.45, (3, 6, 10), 0.70),
+        (0.72, (4, 7, 12), 0.56),
+        (1.00, (5, 9, 15), 0.23),
+    ];
+    pub const INSET_CARD_FILL: Rgb = (0, 0, 0);
+    pub const INSET_CARD_ALPHA: f64 = 0.24;
+    pub const STATUS_PILL_ALPHA: f64 = 0.26;
+    pub const SEGMENT_TRACK_ALPHA: f64 = 0.28;
+    pub const INPUT_FIELD_ALPHA: f64 = 0.36;
+
+    // Hairline & top-lit optical borders.
+    pub const BORDER_SUBTLE_ALPHA: f64 = 0.08;
+    pub const HAIRLINE_DIVIDER_ALPHA: f64 = 0.08;
+    pub const FOCUS_RING_ALPHA: f64 = 0.38;
+    pub const TEXT_SHADOW_DARK_ALPHA: f64 = 0.34;
+
+    // Clear glass bead button tints (`tokens.json` glass.*).
+    pub const PRIMARY_BTN_REST: f64 = 0.92;
+    pub const PRIMARY_BTN_HOVER: f64 = 0.98;
+    pub const PRIMARY_BTN_PRESS: f64 = 0.80;
+    pub const SECONDARY_BTN_REST: f64 = 0.07;
+    pub const SECONDARY_BTN_HOVER: f64 = 0.14;
+    pub const SECONDARY_BTN_PRESS: f64 = 0.20;
+
+    // Converged radius scale (`tokens.json` radius.*).
+    pub const RADIUS_XS: f64 = 8.0;
+    pub const RADIUS_SM: f64 = 10.0;
+    pub const RADIUS_MD: f64 = 12.0;
+    pub const RADIUS_LG: f64 = 14.0;
+    pub const RADIUS_XL: f64 = 16.0;
+    pub const RADIUS_2XL: f64 = 22.0;
+    pub const RADIUS_4XL: f64 = 26.0;
+
+    /// Dark micro-aurora refraction presets (`tokens.json` auroraPresets.*).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AuroraPreset {
+        pub stop0: Rgb,
+        pub stop1: Rgb,
+        pub stop2: Rgb,
+        pub radial: Rgb,
+    }
+
+    pub const AURORA_BRAND_BLUE: AuroraPreset = AuroraPreset {
+        stop0: (38, 99, 235),
+        stop1: (56, 189, 247),
+        stop2: (79, 69, 230),
+        radial: ACCENT_BLUE,
+    };
+    pub const AURORA_SUBSTAGE_INDIGO: AuroraPreset = AuroraPreset {
+        stop0: (66, 56, 201),
+        stop1: (130, 140, 247),
+        stop2: (110, 41, 217),
+        radial: ACCENT_CYAN,
+    };
+    pub const AURORA_ACTIVE_EMERALD: AuroraPreset = AuroraPreset {
+        stop0: (5, 150, 105),
+        stop1: (51, 212, 153),
+        stop2: (3, 133, 199),
+        radial: ACCENT_EMERALD,
+    };
+    pub const AURORA_WARNING_AMBER: AuroraPreset = AuroraPreset {
+        stop0: (194, 64, 13),
+        stop1: (250, 145, 61),
+        stop2: (191, 23, 92),
+        radial: ACCENT_AMBER,
+    };
+
+    pub const PANEL_EXPONENT: f64 = 2.65;
+    pub const PILL_EXPONENT: f64 = 2.15;
+
+    pub fn corner_exponent(radius: f64, limit: f64) -> f64 {
+        if radius >= limit - 0.5 { PILL_EXPONENT } else { PANEL_EXPONENT }
+    }
+
+    /// Follow the animated height without a jump when crossing the card threshold.
+    pub fn capsule_radius(height: f64) -> f64 {
+        (height * 0.5).clamp(0.0, 30.0)
+    }
+
+    /// Strict concentric corner formula: `R_inner = max(0, R_outer - inset)`.
+    pub fn concentric_radius(outer: f64, inset: f64) -> f64 {
+        (outer - inset).max(0.0)
+    }
+}

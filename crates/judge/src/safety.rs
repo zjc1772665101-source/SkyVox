@@ -110,9 +110,20 @@ fn dangerous_mcp_tool(tool: &str) -> bool {
     re.is_match(&tool[start..]).unwrap_or(true)
 }
 
-/// Checks whether a background `cua_act` batch contains a high-risk action (delete / pay / send / destructive shell text).
+fn destructive_label(text:&str,asks:&[&str])->bool{
+    asks.contains(&"delete") && (text.contains("格式化") || text.contains("删除") ||
+        text.split(|c:char|!c.is_alphanumeric()).any(|w|w.eq_ignore_ascii_case("format")||w.eq_ignore_ascii_case("delete")))
+    || asks.contains(&"pay") && (text.contains("支付")||text.contains("付款")||text.contains("转账"))
+}
+
+/// Checks driver-observed names as well as the planner's description.
 fn dangerous_cua_act(step: &Step, asks: &[&str]) -> String {
+    let trusted: Vec<_> = step.args.get("steps").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(|s| kalino_base::targets::resolve_target(s["element_token"].as_str()?)).collect();
     let mut texts: Vec<&str> = Vec::new();
+    for target in &trusted {
+        texts.extend([target.role.as_str(),target.label.as_str()]);
+    }
     if !step.label.trim().is_empty() {
         texts.push(&step.label);
     }
@@ -146,6 +157,9 @@ fn dangerous_cua_act(step: &Step, asks: &[&str]) -> String {
         }
     }
     for text in &texts {
+        if destructive_label(text,asks) {
+            return tr("“{text}”", &[("text", text)]);
+        }
         for kind in asks {
             if let Ok(Some(m)) = found(kind).find(text) {
                 return tr("“{text}”", &[("text", m.as_str())]);
@@ -202,6 +216,9 @@ pub fn same_act(why: &str, yes: &str) -> bool {
 }
 
 pub fn approval_kind(step:&Step,why:&str)->&'static str {
+    if step.kind=="cua_act" {
+        for kind in DEFAULT_ASKS {if !dangerous_cua_act(step,&[kind]).is_empty(){return kind}}
+    }
     if kalino_base::protocol::LOCAL_TOOLS.contains(&step.kind.as_str()) {return "shell"}
     for kind in ACT_KINDS {
         if found(kind).is_match(why).unwrap_or(false) || !refuse(step,None,true,&[kind]).is_empty() {return kind}
@@ -420,6 +437,7 @@ pub fn refuse(step: &Step, element: Option<&Element>, words: bool, asks: &[&str]
                 texts.push(e.value.clone());
             }
             for text in &texts {
+                if destructive_label(text,asks){return tr("“{text}”",&[("text",text)])}
                 for kind in asks {
                     if let Ok(Some(m)) = found(kind).find(text) {
                         return tr("“{text}”", &[("text", m.as_str())]);

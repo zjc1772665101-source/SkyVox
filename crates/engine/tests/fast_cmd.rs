@@ -19,6 +19,31 @@ use std::sync::{Arc, Mutex};
 // -------------------------------------------------------------------------
 
 #[test]
+fn activation_requires_a_single_app_name() {
+    for (text, app) in [
+        ("打开 T3 界面", "T3"), ("切到微信的界面", "微信"), ("打开后台的微信", "微信"),
+        ("打开已经打开了的微信", "微信"), ("唤起一下后台微信窗口", "微信"),
+        ("切换到浏览器", "Edge"), ("显示谷歌页面", "Chrome"), ("切回 VS Code", "Visual Studio Code"),
+        ("focus vscode", "Visual Studio Code"), ("show cursor", "Cursor"), ("切回qq", "QQ"),
+        ("打开飞书软件", "飞书"), ("打开钉钉", "钉钉"), ("打开网易云", "网易云音乐"),
+        ("switch to terminal", "Windows Terminal"), ("打开设置", "设置"), ("打开文件夹", "Explorer"),
+        ("Switch to Notion", "Notion"), ("focus Obsidian", "Obsidian"), ("显示日历", "日历"),
+        ("打开X", "X"), ("打开Abc123456789", "Abc123456789"),
+    ] {
+        assert_eq!(fast_cmd::parse(text), Some(FastCmd::ActivateApp(app.into())), "{text}");
+    }
+    for text in [
+        "打开微信给老王发个消息", "打开微信给张三发个你好", "打开微信发消息",
+        "我的微信来消息了打开看看并回复好", "打开微信，回复好", "切回QQ给小王打电话",
+        "打开飞书然后搜索", "不要打开微信", "打开微信吗", "show Slack and reply",
+        "switch to Notion then copy", "focus A;B", "显示窗口", "打开Abc1234567890",
+        "请请请请请请请请请请请请请请请请请请请请请请请请请请请打开微信",
+    ] {
+        assert_eq!(fast_cmd::parse(text), None, "{text}");
+    }
+}
+
+#[test]
 fn parses_media_scroll_and_volume_commands_with_politeness() {
     let cases = [
         // Media pause
@@ -48,6 +73,9 @@ fn parses_media_scroll_and_volume_commands_with_politeness() {
         // Scroll
         ("往下滑", FastCmd::Scroll { down: true, amount: 6 }),
         ("向下滚动一下", FastCmd::Scroll { down: true, amount: 6 }),
+        ("嗯，往下滑一些。", FastCmd::Scroll { down: true, amount: 6 }),
+        ("向上滑动", FastCmd::Scroll { down: false, amount: 6 }),
+        ("嗯，声音放小", FastCmd::VolumeStep { up: false }),
         ("再往下", FastCmd::Scroll { down: true, amount: 6 }),
         ("往上滑", FastCmd::Scroll { down: false, amount: 6 }),
         ("向上滚动", FastCmd::Scroll { down: false, amount: 6 }),
@@ -74,7 +102,7 @@ fn parses_media_scroll_and_volume_commands_with_politeness() {
     for (input, expected) in cases {
         assert_eq!(
             fast_cmd::parse(input),
-            Some(expected),
+            Some(expected.clone()),
             "expected `{input}` to parse as {expected:?}"
         );
     }
@@ -279,6 +307,7 @@ fn gsmtc_verify_media_transition_detects_real_change_and_unchanged_fallback() {
 
 #[derive(Default)]
 struct MockDesktop {
+    feedback: Mutex<Vec<serde_json::Value>>,
     observes: AtomicUsize,
     executed: Mutex<Vec<Action>>,
     chats: Mutex<Vec<(String, String)>>,
@@ -286,6 +315,9 @@ struct MockDesktop {
 }
 
 impl Desktop for MockDesktop {
+    fn feedback(&self, payload: serde_json::Value) {
+        self.feedback.lock().unwrap().push(payload);
+    }
     fn observe(&self, obs_id: &str, t: f64) -> Result<Observation, Trouble> {
         self.observes.fetch_add(1, Ordering::SeqCst);
         Ok(Observation {
@@ -317,7 +349,10 @@ impl Desktop for MockDesktop {
 
     fn execute(&self, a: &Action, _rest: bool) -> Result<Outcome, Trouble> {
         self.executed.lock().unwrap().push(a.clone());
-        Ok(("done".into(), String::new()))
+        if a.kind == "activate_app" && a.args["app"] == "Missing" {
+            return Ok(("failed".into(), "not found".into()));
+        }
+        Ok(("done".into(), if a.args.get("amount") == Some(&json!(30)) { "scroll_at_top=true".into() } else { String::new() }))
     }
 
     fn serves(&self, name: &str) -> bool {
@@ -385,15 +420,18 @@ impl MockFastExecutor {
 
 impl FastCmdExecutor for MockFastExecutor {
     fn execute(&self, cmd: FastCmd, _desktop: &dyn Desktop) -> FastCmdOutcome {
-        self.calls.lock().unwrap().push(cmd);
+        self.calls.lock().unwrap().push(cmd.clone());
         if self.succeed {
             FastCmdOutcome::Done {
+                state: kalino_base::protocol::ActionResultState::Verified,
                 kind: cmd.kind_name().into(),
                 args: cmd.args_json(),
                 label: cmd.action_label().into(),
                 detail: "mock gsmtc Playing->Paused (18ms)".into(),
                 reply: "已暂停 Rust 教程".into(),
                 elapsed_ms: 18,
+                writes: 1,
+                reason: "mock_verified".into(),
             }
         } else {
             FastCmdOutcome::Fallback {
@@ -411,6 +449,19 @@ fn temp_trace(name: &str) -> std::path::PathBuf {
         .as_nanos();
     p.push(format!("kalino_fast_cmd_{name}_{nanos}.jsonl"));
     p
+}
+
+#[test]
+fn feedback_only_reads_final_question_answer() {
+    let desktop = Arc::new(MockDesktop::default());
+    let planner = Arc::new(CountingPlanner::new("已经八点了。"));
+    let mut live = Live::new(desktop.clone(),planner,Box::new(Core::new("test",CoreConfig::default(),None)),
+        &temp_trace("feedback"),Setup::default()).unwrap();
+    let result = live.run("现在几点了？",3.,&[],0.,None);
+    assert_eq!(result.says,["已经八点了。"]);
+    let messages = desktop.feedback.lock().unwrap();
+    let spoken:Vec<_> = messages.iter().filter_map(|m|m["speech"].as_str()).collect();
+    assert_eq!(spoken,["已经八点了。"]);
 }
 
 #[test]
@@ -553,6 +604,52 @@ fn e2e_compound_sentence_bypasses_fast_cmd_and_goes_to_planner() {
     assert!(exec.calls.lock().unwrap().is_empty(), "compound sentence must not hit fast_cmd");
     assert_eq!(planner.calls.load(Ordering::SeqCst), 1);
     assert_eq!(res.says, vec!["已按多步计划处理".to_string()]);
+    let _ = std::fs::remove_file(&trace);
+}
+
+#[test]
+fn native_app_activation_verifies_once_or_falls_back() {
+    let desktop = MockDesktop::default();
+    for text in ["打开 T3 界面", "切到微信的界面", "打开后台的微信", "打开已经打开了的微信"] {
+        let app = if text.contains("T3") { "T3" } else { "微信" };
+        let result = NativeFastCmdExecutor.execute(fast_cmd::parse(text).unwrap(), &desktop);
+        assert!(matches!(result, FastCmdOutcome::Done {
+            state: ActionResultState::Verified, writes: 1, reply, ..
+        } if reply == format!("已切到 {app}")));
+        let actions = desktop.executed.lock().unwrap();
+        let action = actions.last().unwrap();
+        assert_eq!(action.kind, "activate_app");
+        assert_eq!(action.args["app"], app);
+    }
+    assert_eq!(desktop.executed.lock().unwrap().len(), 4);
+    let missing = fast_cmd::parse("focus Missing").unwrap();
+    assert!(matches!(NativeFastCmdExecutor.execute(missing, &desktop), FastCmdOutcome::Fallback { .. }));
+}
+
+#[test]
+fn confirmed_app_switches_skip_planning() {
+    let desktop = Arc::new(MockDesktop::default());
+    let planner = Arc::new(CountingPlanner::new("planned"));
+    let trace = temp_trace("activate");
+    let mut live = Live::new(
+        desktop.clone(),
+        planner.clone(),
+        Box::new(Core::new("test", CoreConfig { session: true, ..CoreConfig::default() }, None)),
+        &trace,
+        Setup { fast_cmd: Some(Arc::new(NativeFastCmdExecutor)), ..Setup::default() },
+    ).unwrap();
+    live.deliver(Event::Start(Start { t: 0.0.into() }));
+    for (i, text) in ["打开 T3 界面", "切到微信的界面", "打开后台的微信", "打开已经打开了的微信"]
+        .into_iter().enumerate()
+    {
+        live.deliver(Event::Speech(Speech {
+            t: (i as f64 + 1.0).into(), text: text.into(), r#final: true, lull: false,
+        }));
+    }
+    assert_eq!(planner.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(desktop.executed.lock().unwrap().len(), 4);
+    assert_eq!(live.says, ["已切到 T3", "已切到 微信", "已切到 微信", "已切到 微信"]);
+    drop(live);
     let _ = std::fs::remove_file(&trace);
 }
 

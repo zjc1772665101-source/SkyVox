@@ -15,7 +15,7 @@ use kalino_base::protocol::{not_known, not_known_of, ran_in_part, ran_in_part_of
 use kalino_base::py;
 use kalino_models::api::{self, ApiError};
 use kalino_models::chatgpt::APP_NAME;
-use kalino_models::reply::CUT_SHORT;
+use kalino_models::reply::{RequestMetrics, CUT_SHORT};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -670,6 +670,89 @@ pub trait Planner: Send + Sync {
     fn in_pieces(&self) -> bool {
         false
     }
+
+    /// Zero-image text fast path (selection rewrite, polish, plain Q&A): 0 screenshots, 0 vision tokens, no desktop
+    /// tool declarations, routed directly to the user's selected primary model channel without dummy/black images.
+    fn plan_text(&self, _req: &TextPlanRequest) -> Result<TextPlanReply, Failed> {
+        Err(Failed::Unable("this planner does not support the zero-image text fast path"))
+    }
+
+    /// Independent text turn. Streaming planners must keep partial output off the foreground UI.
+    fn plan_background(&self, req: &TextPlanRequest) -> Result<TextPlanReply, Failed> {
+        self.plan_text(req)
+    }
+
+    /// Redacted metrics for the latest completed turn (no user text, images, tool args, or secrets).
+    fn last_metrics(&self) -> Option<RequestMetrics> {
+        None
+    }
+
+    /// Redacted metrics history for all completed turns in this planner session.
+    fn metrics_history(&self) -> Vec<RequestMetrics> {
+        Vec::new()
+    }
+}
+
+/// Zero-image text fast-path request (e.g. text rewrite/polish or plain Q&A without screen capture).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextPlanRequest {
+    pub request: String,
+    pub system: String,
+    pub prompt: String,
+    pub selection: String,
+    pub effort: String,
+    pub max_tokens: i64,
+}
+
+impl TextPlanRequest {
+    /// Builds the plain-text user input combining `prompt` and optional `selection` without any image placeholders.
+    pub fn user_text(&self) -> String {
+        let p = self.prompt.trim();
+        let s = self.selection.trim();
+        match (p.is_empty(), s.is_empty()) {
+            (false, true) => p.to_string(),
+            (true, false) => s.to_string(),
+            (true, true) => String::new(),
+            (false, false) => format!("{p}\n\n---\n{s}"),
+        }
+    }
+}
+
+/// Zero-image text fast-path reply with redacted request telemetry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextPlanReply {
+    pub text: String,
+    pub stop: String,
+    pub model: String,
+    pub metrics: RequestMetrics,
+}
+
+/// Compact per-turn image and history budget to prevent unbounded zoom loops and redundant historical image resends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageBudget {
+    /// Maximum on-demand zoom follow-up rounds per `plan()` call (default 1: initial turn + at most 1 local crop).
+    pub max_zooms: usize,
+    /// Maximum retained images across history + current turn (0 disables additional image-count tightening).
+    pub max_images: usize,
+    /// Maximum encoded historical image bytes carried into a single turn (0 disables byte cap).
+    pub max_history_image_bytes: usize,
+}
+
+impl Default for ImageBudget {
+    fn default() -> ImageBudget {
+        ImageBudget {
+            max_zooms: DEFAULT_MAX_ZOOMS,
+            max_images: DEFAULT_COMPACT_IMAGE_MAX,
+            max_history_image_bytes: DEFAULT_HISTORY_IMAGE_BYTES_BUDGET,
+        }
+    }
+}
+
+impl ImageBudget {
+    /// Budget that keeps legacy behavior with no extra byte/image tightening (still caps zoom at `ZOOMS`).
+    pub fn legacy() -> ImageBudget {
+        ImageBudget { max_zooms: ZOOMS, max_images: 0, max_history_image_bytes: 0 }
+    }
 }
 
 /// The user's words as one request has them: its utterances, numbered across the session from `first`, each as the
@@ -798,6 +881,16 @@ pub struct Machine {
     pub shortcuts: Vec<Shortcut>,
 }
 
+#[test]
+fn batch_guidance_only_for_local_cua() {
+    let mut m = Machine { local: true, ..Default::default() };
+    assert!(!shortcuts_said(&m).contains("isolated browser"));
+    m.cua = true;
+    assert!(shortcuts_said(&m).contains("one temporary profile call"));
+    m.local = false;
+    assert!(!shortcuts_said(&m).contains("isolated browser"));
+}
+
 /// A key combination the user set for their own use, as the agent says in /health: its keys as a combo is written
 /// ("cmd+l"), what it does there, and whether it is one of the system's own that the user turned off (it does nothing)
 /// rather than one set for a menu item (the agent does not press it).
@@ -825,6 +918,7 @@ pub fn shortcuts_said(machine: &Machine) -> String {
                               json!(machine.mcp_servers)));
         }
         if machine.cua {
+            said.push("Only when isolated browser batches are offered (CUA 0.87+), combine public web steps into one temporary profile call: navigate, click, set_value, final extract. No login, passwords, payment, deletion or scripts.".into());
             said.push("For standard windows and browsers prefer cua_inspect then cua_act with snapshot_id:index tokens in the background. Use cua_browser for tab bindings, cua_inspect on the same window for page controls. Fall back to visual input only for empty trees, custom rendering or visual verification.".into());
         }
     }
@@ -871,8 +965,16 @@ pub fn stay_quiet_tool() -> Tool {
     Tool { name: "stay_quiet", text: "Do nothing and say nothing, when what was said is not for you.", args: json!({}) }
 }
 
-/// The closer looks (zoom) one request may take; each is answered before the reply's actions run.
+/// Legacy upper bound on closer looks (zoom) kept for backward compatibility; see `DEFAULT_MAX_ZOOMS`.
 pub const ZOOMS: usize = 3;
+/// Default cap on on-demand zoom follow-ups per `plan()` call (at most 1 local crop re-ask).
+pub const DEFAULT_MAX_ZOOMS: usize = 1;
+/// Default compact image count cap across conversation history + current turn.
+pub const DEFAULT_COMPACT_IMAGE_MAX: usize = 4;
+/// Default compact byte budget for historical encoded images re-sent in a single request (~1.5 MB).
+pub const DEFAULT_HISTORY_IMAGE_BYTES_BUDGET: usize = 1_500_000;
+/// Default concise system prompt for zero-image plain-text fast path requests.
+pub const TEXT_FAST_PATH_SYSTEM: &str = "Answer concisely and directly. Return only the requested text.";
 pub const LOOK_FIRST: &str = "Not executed: this reply also looked closer; call it again once you have seen that.";
 pub const NOTHING_THERE: &str = "Nothing to show: that area lies outside the screenshot or is too small.";
 // What a closer look shows, told in numbers: given only "enlarged", a model misjudges where in the screenshot a point

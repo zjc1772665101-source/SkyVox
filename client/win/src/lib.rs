@@ -11,6 +11,8 @@ pub mod island;
 pub mod motion;
 pub mod named;
 pub mod place;
+#[path = "../../../crates/base/src/instructions.rs"]
+pub mod instructions;
 pub mod seat;
 pub mod settings;
 pub mod tray;

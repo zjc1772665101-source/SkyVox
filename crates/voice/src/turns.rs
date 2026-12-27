@@ -9,7 +9,7 @@
 //! carries signs of how sure it is that the user speaks (echo.rs), and a turn is told once there is enough of that in
 //! it; one that ends without is told to nobody.
 
-use crate::endpoint::{Endpointer, Judge, Window, QUIET, WINDOW};
+use crate::endpoint::{EarlyCommitHint, EndpointMode, Endpointer, Judge, Window, QUIET, WINDOW};
 use crate::mel::SR;
 
 pub const PREROLL: f64 = 0.48;       // seconds of audio before the first sound that go to the recognizer with it
@@ -78,6 +78,7 @@ pub struct Turns<J: Judge, F: FnMut() -> Endpointer<J>> {
     e: Endpointer<J>,
     signs: Vec<f32>,         // of the endpointer's own audio
     recent: Vec<u8>,         // what the recognizer has yet to hear: the last PREROLL seconds, and a turn not told yet
+    tail_voice: Vec<u8>,     // rolling last voice bytes to preserve sub-window remainder across turn boundaries
     start: usize,            // bytes of audio before the endpointer's own
     heard: usize,            // bytes of audio so far
     began: Option<usize>,    // the audio when the turn under way began
@@ -88,7 +89,36 @@ pub struct Turns<J: Judge, F: FnMut() -> Endpointer<J>> {
 impl<J: Judge, F: FnMut() -> Endpointer<J>> Turns<J, F> {
     pub fn new(mut fresh: F) -> Self {
         let e = fresh();
-        Turns { fresh, e, signs: Vec::new(), recent: Vec::new(), start: 0, heard: 0, began: None, told: false, lull: 0 }
+        Turns {
+            fresh,
+            e,
+            signs: Vec::new(),
+            recent: Vec::new(),
+            tail_voice: Vec::new(),
+            start: 0,
+            heard: 0,
+            began: None,
+            told: false,
+            lull: 0,
+        }
+    }
+
+    pub fn endpointer(&self) -> &Endpointer<J> {
+        &self.e
+    }
+
+    pub fn endpointer_mut(&mut self) -> &mut Endpointer<J> {
+        &mut self.e
+    }
+
+    /// Update the active turn's streaming/fast-command early-commit hint.
+    pub fn set_early_commit_hint(&mut self, hint: Option<EarlyCommitHint>) {
+        self.e.set_early_commit_hint(hint);
+    }
+
+    /// Switch the active turn's endpoint mode (e.g. `OpenMicCommand`, `OpenMicDictation`, `PushToTalk`).
+    pub fn set_mode(&mut self, mode: EndpointMode) {
+        self.e.set_mode(mode);
     }
 
     pub fn feed(&mut self, piece: Piece) -> Result<Brought, String> {
@@ -96,6 +126,15 @@ impl<J: Judge, F: FnMut() -> Endpointer<J>> Turns<J, F> {
         self.signs.extend_from_slice(piece.signs);
         if !self.told {
             self.recent.extend_from_slice(piece.voice);
+        } else if !piece.voice.is_empty() {
+            // Keep at most one PREROLL worth of trailing voice so any sub-window remainder carried
+            // into the next turn retains its exact matching voice samples.
+            let cap = bytes(PREROLL).max(2 * WINDOW);
+            self.tail_voice.extend_from_slice(piece.voice);
+            if self.tail_voice.len() > cap {
+                let drop = self.tail_voice.len() - cap;
+                self.tail_voice.drain(..drop);
+            }
         }
         if self.began.is_none() {
             self.recent.drain(..self.recent.len().saturating_sub(bytes(PREROLL)));
@@ -105,12 +144,13 @@ impl<J: Judge, F: FnMut() -> Endpointer<J>> Turns<J, F> {
         let since = match self.began {
             Some(at) => at,
             None if self.e.armed() => {
-                self.began = Some(self.heard);
-                self.heard
+                let first_end = self.start + self.e.done_to();
+                self.began = Some(first_end);
+                first_end
             }
             None => {
                 if self.e.audio().len() > bytes(FORGET) {
-                    self.next();
+                    self.next(true);
                 }
                 return Ok(step);
             }
@@ -120,12 +160,65 @@ impl<J: Judge, F: FnMut() -> Endpointer<J>> Turns<J, F> {
             let at = self.spoken().next().unwrap_or(0.0);
             step.began = Some(Began { at, now: seconds(self.heard), audio: std::mem::take(&mut self.recent) });
         }
-        if ended || self.heard - since >= bytes(LONGEST) {
-            step.over = self.over(ended);
+        let over_longest = self.heard.saturating_sub(since) >= bytes(LONGEST);
+        if ended || over_longest {
+            step.over = self.over(ended, true);
         } else if self.told {
             step.lull = self.lulled();
         }
         Ok(step)
+    }
+
+    /// Push-to-Talk instant commit ("release key = period"): immediately drain any unjudged tail
+    /// samples without waiting for silence windows and emit the complete turn (`endpointed: true`).
+    ///
+    /// - If speech was already announced (`Began`), `step.over` carries the committed `Over`.
+    /// - If a very short command (<160 ms) had not yet filled a full window before key release,
+    ///   draining the tail emits both `step.began` and `step.over` together so nothing is lost.
+    /// - If only silence was recorded while holding the key, resets cleanly and returns empty `Brought`.
+    pub fn release_commit(&mut self) -> Result<Brought, String> {
+        let mut step = Brought::default();
+        let has_speech = self.e.force_finish()?;
+        if !has_speech && !self.told {
+            self.next(false);
+            self.recent.clear();
+            self.tail_voice.clear();
+            return Ok(step);
+        }
+        if self.began.is_none() {
+            self.began = Some(self.start + self.e.done_to());
+        }
+        if !self.told && self.sure() {
+            self.told = true;
+            let at = self.spoken().next().unwrap_or_else(|| seconds(self.heard));
+            step.began = Some(Began {
+                at,
+                now: seconds(self.heard),
+                audio: std::mem::take(&mut self.recent),
+            });
+        }
+        step.over = self.over(true, false);
+        Ok(step)
+    }
+
+    /// Feed a final trailing audio piece on key release and immediately commit the turn.
+    pub fn release_commit_with_tail(&mut self, tail: Piece) -> Result<Brought, String> {
+        let mut step = self.feed(tail)?;
+        if step.over.is_some() {
+            return Ok(step);
+        }
+        let committed = self.release_commit()?;
+        if step.began.is_none() {
+            step.began = committed.began;
+        }
+        step.over = committed.over;
+        step.lull = None;
+        Ok(step)
+    }
+
+    /// Convenience wrapper over [`Self::release_commit`] returning the committed [`Over`] directly.
+    pub fn force_finish(&mut self) -> Result<Option<Over>, String> {
+        self.release_commit().map(|b| b.over)
     }
 
     /// Whether the user is in the turn under way: the signs of its windows with speech say so.
@@ -152,7 +245,7 @@ impl<J: Judge, F: FnMut() -> Endpointer<J>> Turns<J, F> {
 
     /// The microphone has ended: the turn under way, if there is one, is over.
     pub fn end(&mut self) -> Option<Over> {
-        self.began.and_then(|_| self.over(false))
+        self.began.and_then(|_| self.over(false, false))
     }
 
     /// The ends of the windows with speech in them, in the microphone's time.
@@ -161,21 +254,65 @@ impl<J: Judge, F: FnMut() -> Endpointer<J>> Turns<J, F> {
     }
 
     /// The turn under way is over: it, if it was told.
-    fn over(&mut self, endpointed: bool) -> Option<Over> {
+    fn over(&mut self, endpointed: bool, carry_remainder: bool) -> Option<Over> {
         let told = self.told;
         let now = seconds(self.heard);
         let last = self.e.log.last().map_or(now, |w| seconds(self.start) + w.t);
         let speech_end = self.spoken().next_back().unwrap_or(now);
-        let e = self.next();
-        self.recent.clear();
+        let e = self.next(carry_remainder);
+        if !carry_remainder {
+            self.recent.clear();
+            self.tail_voice.clear();
+        }
         told.then(|| Over { at: if endpointed { last } else { now }, now, speech_end, endpointed, windows: e.log })
     }
 
     /// Listen afresh for the next turn; the endpointer until now.
-    fn next(&mut self) -> Endpointer<J> {
-        self.start = self.heard;
-        self.signs.clear();
+    ///
+    /// When `carry_remainder` is true, any unjudged sub-window audio (plus matching voice & signs)
+    /// already buffered past `done_to` is carried seamlessly into the next turn so 10ms / 20ms / 100ms
+    /// chunk boundaries never drop samples.
+    fn next(&mut self, carry_remainder: bool) -> Endpointer<J> {
+        let rem_judged = if carry_remainder {
+            self.e.unjudged_audio().to_vec()
+        } else {
+            Vec::new()
+        };
+        let rem_bytes = rem_judged.len();
+
+        let carried_signs = if carry_remainder && !self.signs.is_empty() && rem_bytes > 0 {
+            let keep = (rem_bytes / 2) / SIGN;
+            if keep > 0 && keep <= self.signs.len() {
+                self.signs[self.signs.len() - keep..].to_vec()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let carried_voice = if carry_remainder && rem_bytes > 0 {
+            if self.told {
+                let take = rem_bytes.min(self.tail_voice.len());
+                self.tail_voice[self.tail_voice.len() - take..].to_vec()
+            } else {
+                let take = rem_bytes.min(self.recent.len());
+                self.recent[self.recent.len() - take..].to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+
+        self.start = self.heard.saturating_sub(rem_bytes);
+        self.signs = carried_signs;
+        self.recent = carried_voice;
+        self.tail_voice.clear();
         (self.began, self.told, self.lull) = (None, false, 0);
-        std::mem::replace(&mut self.e, (self.fresh)())
+
+        let mut fresh = (self.fresh)();
+        if !rem_judged.is_empty() {
+            fresh.seed_unjudged(&rem_judged);
+        }
+        std::mem::replace(&mut self.e, fresh)
     }
 }

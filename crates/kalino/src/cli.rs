@@ -17,7 +17,7 @@ use std::path::Path;
 use kalino_base::lang::{self, tr};
 use kalino_base::places;
 
-pub const COMMANDS: [&str; 5] = ["start", "login", "logout", "live", "hear"];
+pub const COMMANDS: [&str; 6] = ["start", "login", "logout", "live", "hear", "doctor"];
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// --dangerously-skip-approvals: all, or some of the kinds of act (ACT_KINDS), comma-separated.
@@ -74,6 +74,7 @@ pub fn build_parser_for(data: &Path) -> Parser {
     ap.description("SkyVox: operate the computer by speaking (or typing). With no command it starts; anything else \
                     than a command is what to do first: skyvox \"open the calculator\"");
     ap.commands("cmd");
+    ap.command("doctor","检查本地配置、语音、驱动、后台隔离桌面和代理状态").arg(&["--json"]).store_true().help("输出 JSON");
     let apis = built_in_apis().join(", ");
     let kinds = ACT_KINDS.join(",");
 
@@ -101,11 +102,13 @@ pub fn build_parser_for(data: &Path) -> Parser {
     so.arg(&["--early"]).choices(&["lull", "prefill", "model", "probe"]).help("as skyvox live --early");
     so.arg(&["--ahead"]).kind(INT).help("as skyvox live --ahead");
     so.arg(&["--hold"]).kind(FLOAT).help("as skyvox live --hold");
-    so.arg(&["--effort"]).choices(&["xhigh", "medium", "low"]).help("as skyvox live --effort");
+    so.arg(&["--effort"]).choices(&kalino_models::reply::EFFORTS).help("as skyvox live --effort");
     so.arg(&["--dangerously-skip-approvals"]).metavar("KINDS").kind(SKIPPED)
         .help(&format!("do these without asking first: all, or some of {kinds} (comma-separated)"));
     so.arg(&["--check-done"]).kind(INT).help("as skyvox live --check-done");
     so.arg(&["--think-cap"]).kind(INT).help("as skyvox live --think-cap");
+    so.arg(&["--picture-width"]).kind(INT).metavar("N")
+        .help("limit screenshot width to N pixels (default 1280, 0 for original width)");
     for switch in OWN {                           // as skyvox live's, named nowhere in the help either
         let arg = so.arg(&[switch]);
         if switch == "--act-most" { arg.kind(INT) } else { arg.store_true() }.help(SUPPRESS);
@@ -154,6 +157,8 @@ pub fn build_parser_for(data: &Path) -> Parser {
 const DEVICES: &[&str] = &["cpu", "directml", "cuda"];
 
 fn speech_switches(p: &mut Parser) {
+    p.arg(&["--no-shots"]).store_true().help("keep screenshots in memory only");
+    p.arg(&["--mode"]).choices(&["command","dictation","guide"]).help("session interaction mode");
     p.arg(&["--voice-preset"]).choices(&["qwen3-0.6b","qwen3-1.7b","qwen3-torch","groq","openai","siliconflow"])
         .help("local Qwen3 ONNX (1.7B downloads 2.4 GB), local PyTorch CUDA server (qwen3-torch), or cloud STT via GROQ_API_KEY, OPENAI_API_KEY or SILICONFLOW_API_KEY");
     p.arg(&["--no-cua"]).store_true().help("disable local cua-driver tools");
@@ -296,9 +301,8 @@ fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
     lp.arg(&["--recheck"]).store_true()
         .help("with --think auto: when the model would end or ask the user without having thought, ask again with \
                thinking and go by that");
-    lp.arg(&["--effort"]).choices(&["xhigh", "medium", "low"])
-        .help("how deep to think: low by default (the demo's setting); Qwen's template defaults to xhigh, Claude's API \
-               to medium");
+    lp.arg(&["--effort"]).choices(&kalino_models::reply::EFFORTS)
+        .help("requested reasoning effort, from none to max (default low). Availability depends on the model");
     lp.arg(&["--api-key-file"])
         .help("for --model claude-*, deepseek:<model>, gemini:<model> or openai:<model>: that API's key in this JSON's \
                key field, and a gateway in its url field (optional); the one kept by skyvox login if left out, else \
@@ -395,13 +399,19 @@ fn reasoning(ns: &Namespace, default: &str) -> Option<String> {
     if think == "off" || ns.get("no_thinking").is_some_and(Value::flag) {
         Some("off".into())
     } else if !think.is_empty() || matches!(ns.get("effort"), Some(Value::Str(_))) {
-        Some(text(ns, "effort", default))
+        let effort = text(ns, "effort", default);
+        Some(if effort == "none" { "off".into() } else { effort })
     } else {
         None
     }
 }
 
 /// kalino live's command line as a session's Options: each switch given over its value when left out.
+fn mode(ns:&Namespace)->kalino_base::protocol::InteractionMode {
+    use kalino_base::protocol::InteractionMode::*;
+    match text(ns,"mode","").as_str() { "dictation"=>Dictation,"guide"=>Guide,_=>Command }
+}
+
 pub fn options(ns: &Namespace) -> Options {
     let d = Options::default();
     Options {
@@ -409,6 +419,7 @@ pub fn options(ns: &Namespace) -> Options {
         local_asr: local_asr(ns), stt: stt(ns), voice_preset: text(ns, "voice_preset", ""),
         voice_threads: number(ns, "threads", kalino_voice::hear::default_threads() as i64).max(1) as usize,
         no_cua: ns.get("no_cua").is_some_and(Value::flag),
+        no_shots: ns.get("no_shots").is_some_and(Value::flag), mode:mode(ns),
         no_mcp: ns.get("no_mcp").is_some_and(Value::flag), mcp_config: text(ns, "mcp_config", ""),
         fast: fast(ns), reasoning: reasoning(ns, &d.effort),
         gap: real(ns, "gap", d.gap), qvoice: text(ns, "qvoice", &d.qvoice), context: text(ns, "context", &d.context),
@@ -466,12 +477,14 @@ pub fn asked(ns: &Namespace) -> Asked {
         local_asr: local_asr(ns), stt: stt(ns), voice_preset: text(ns, "voice_preset", ""),
         voice_threads: number(ns, "threads", kalino_voice::hear::default_threads() as i64).max(1) as usize,
         no_cua: ns.get("no_cua").is_some_and(Value::flag),
+        no_shots: ns.get("no_shots").is_some_and(Value::flag), mode:mode(ns),
         no_mcp: ns.get("no_mcp").is_some_and(Value::flag), mcp_config: text(ns, "mcp_config", ""),
         hotwords: list(ns,"hotwords",&s.hotwords),
         effort: text(ns, "effort", &s.effort),
         dangerously_skip_approvals: list(ns, "dangerously_skip_approvals", &s.dangerously_skip_approvals),
         check_done: number(ns, "check_done", s.check_done), think_cap: number(ns, "think_cap", s.think_cap),
         api_think_cap: number(ns, "think_cap", s.api_think_cap),
+        picture_width: number(ns, "picture_width", s.picture_width),
         timeout: real(ns, "timeout", s.timeout), stream_acts: on(ns, "stream_acts", s.stream_acts),
         blind: on(ns, "blind", s.blind), act_most: number(ns, "act_most", s.act_most).max(1),
         ..s
@@ -635,6 +648,7 @@ pub fn logout(store: &Path) -> Result<i32, SettingsError> {
 pub fn run(cmd: &str, ns: Namespace) -> i32 {
     let engine = crate::live::Runtime;
     let done = match cmd {
+        "doctor" => Ok(crate::doctor::run(ns.get("json").is_some_and(Value::flag))),
         "start" => start::start(&asked(&ns), &engine),
         "live" => Ok(engine.live(options(&ns))),
         "logout" => logout(Path::new(&text(&ns, "store", ""))),

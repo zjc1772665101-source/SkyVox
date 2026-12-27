@@ -183,6 +183,7 @@ fn whole(status: u16, kind: &str, data: &[u8], keep: bool) -> Vec<u8> {
         401 => "Unauthorized",
         404 => "Not Found",
         409 => "Conflict",
+        501 => "Not Implemented",
         _ => "Error",
     };
     let mut out = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\

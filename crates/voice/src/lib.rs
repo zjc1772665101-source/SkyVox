@@ -27,5 +27,8 @@ pub mod listen;
 pub mod echo;
 pub mod asr;
 pub mod zipformer;
+pub mod dictation;
+pub mod phonetic;
+pub mod barge_in;
 pub mod gateway;
 pub mod hear;

@@ -20,12 +20,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+fn valid_effort(level: &str) -> bool {
+    level == "off" || kalino_models::reply::EFFORTS.contains(&level)
+}
+
 pub fn preferences(cfg: &Cfg) -> InferencePreferences {
-    let reasoning = match cfg.get("reasoning").and_then(Value::as_str) {
-        Some(r @ ("off" | "low" | "medium" | "xhigh")) => r,
-        _ => "low",
-    };
-    InferencePreferences { reasoning: reasoning.into(), fast: value(cfg, "speed") == "priority" }
+    let reasoning = cfg.get("reasoning").and_then(Value::as_str).filter(|r| valid_effort(r)).unwrap_or("low");
+    InferencePreferences { reasoning: if reasoning == "none" { "off" } else { reasoning }.into(), fast: value(cfg, "speed") == "priority" }
 }
 
 /// Providers whose models the menu lists to pick from.
@@ -113,6 +114,8 @@ pub struct Providers<P> {
     disconnect: Option<Box<dyn Fn() + Send>>,
     input: Option<Box<dyn Fn(&Value) + Send>>,
     active_model: String,
+    background: Option<Box<dyn Fn(Option<P>, &str) + Send>>,
+    tune_background: Option<Box<dyn Fn(Option<&str>) + Send>>,
     signin: Option<Box<dyn Pending>>,
     plan: Plan,
     desk: Option<Arc<dyn Desktop>>,
@@ -166,7 +169,7 @@ impl<P> Providers<P> {
                                    email: String::new(), note: String::new(), tone: String::new(),
                                    known: (String::new(), Cfg::new()), signin: None, plan: Plan::default(), desk: None,
                                    none: None, make, hand, tune: None, disconnect: None, input: None, active_model: value(cfg, "model"),
-                                   list, say };
+                                   list, say, background: None, tune_background: None };
         menu.known = menu.kept();
         Ok(menu)
     }
@@ -174,14 +177,92 @@ impl<P> Providers<P> {
     /// Only explicit command-line settings override the saved preferences until the tray changes them.
     pub fn inference(mut self, overrides: Cfg, tune: impl Fn(InferencePreferences) + Send + 'static,
                      disconnect: impl Fn() + Send + 'static) -> Self {
-        let mut own = object(self.given.get("chatgpt"));
+        let active = self.using();
+        let kind = if active.is_empty() { "chatgpt" } else { &active };
+        let mut own = object(self.given.get(kind));
         own.shift_remove("speed");
         own.shift_remove("reasoning");
         own.extend(overrides);
-        self.given.insert("chatgpt".into(), Value::Object(own));
+        self.given.insert(kind.into(), Value::Object(own));
         self.tune = Some(Box::new(tune));
         self.disconnect = Some(Box::new(disconnect));
         self
+    }
+
+    pub fn background(mut self, hand: impl Fn(Option<P>, &str) + Send + 'static) -> Self {
+        self.background = Some(Box::new(hand));
+        self.restore_background();
+        self
+    }
+
+    fn background_choice(&self) -> (String, String) {
+        let bg = object(self.settings.get("_background_model"));
+        (value(&bg, "provider"), value(&bg, "model"))
+    }
+
+    fn background_effort(&self) -> Option<&str> {
+        self.settings.get("_background_reasoning").and_then(Value::as_str).filter(|r| valid_effort(r))
+    }
+
+    pub fn background_reasoning(mut self, tune: impl Fn(Option<&str>) + Send + 'static) -> Self {
+        tune(self.background_effort());
+        self.tune_background = Some(Box::new(tune));
+        self
+    }
+
+    fn choose_background_effort(&mut self, level: &str) -> Result<(), SettingsError> {
+        let Some(tune) = &self.tune_background else { return Ok(()) };
+        let effort = match level {
+            "follow" => None,
+            r if valid_effort(r) => Some(r),
+            _ => return Err(SettingsError("Invalid background reasoning level".into())),
+        };
+        crate::providers::save_background_reasoning(&self.store, effort)?;
+        if let Some(r) = effort {
+            self.settings.insert("_background_reasoning".into(), json!(r));
+        } else {
+            self.settings.shift_remove("_background_reasoning");
+        }
+        tune(effort);
+        self.post("", "ok");
+        Ok(())
+    }
+
+    fn make_background(&self, kind: &str, model: &str) -> Result<P, SettingsError> {
+        if kind.is_empty() || model.is_empty() || !self.catalog()?.iter().any(|(k,_)| k==kind) {
+            return Err(SettingsError("Invalid background model".into()));
+        }
+        let mut cfg = self.config(kind)?;
+        cfg.insert("model".into(), json!(model));
+        if !gaps(kind, &cfg, &self.plan_store, &self.store)?.is_empty() {
+            return Err(SettingsError("Background model unavailable. Check provider settings.".into()));
+        }
+        (self.make)(kind, &cfg).map_err(SettingsError)
+    }
+
+    fn restore_background(&mut self) {
+        let Some(hand) = &self.background else { return };
+        let (kind, model) = self.background_choice();
+        if kind.is_empty() { hand(None, ""); return; }
+        let planner = self.make_background(&kind, &model);
+        hand(planner.ok(), &format!("{kind} / {model}"));
+    }
+
+    fn choose_background(&mut self, kind: &str, model: &str) -> Result<(), SettingsError> {
+        let Some(hand) = &self.background else { return Ok(()) };
+        let (planner, label) = if kind.is_empty() && model.is_empty() {
+            (None, String::new())
+        } else {
+            if !self.models(&self.using())?.iter().any(|m| m["provider"] == kind && m["model"] == model) {
+                return Err(SettingsError("Unknown background model".into()));
+            }
+            (Some(self.make_background(kind,model)?), format!("{kind} / {model}"))
+        };
+        crate::providers::save_background(&self.store, kind, model)?;
+        self.settings.insert("_background_model".into(), json!({"provider":kind,"model":model}));
+        hand(planner, &label);
+        self.post("", "ok");
+        Ok(())
     }
 
     pub fn input(mut self, f: impl Fn(&Value) + Send + 'static) -> Self {
@@ -286,8 +367,11 @@ impl<P> Providers<P> {
                    else { tr("none yet, pick one below", &[]) };
         let account = json!({"signed_in": signed_in(&self.plan_store), "email": self.email,
                              "waiting": self.signin.is_some()});
-        let p = preferences(&self.config("chatgpt")?);
+        let p = preferences(&self.config(if using.is_empty() { "chatgpt" } else { &using })?);
+        let (provider, model) = self.background_choice();
         Ok(json!({"use": using, "name": said, "note": self.note, "tone": self.tone, "account": account,
+                  "background_model": {"provider":provider,"model":model},
+                  "background_reasoning": self.background_effort().unwrap_or("follow"),
                   "reasoning": p.reasoning, "speed": if p.fast { "priority" } else { "" },
                   "models": self.models(&using)?, "groups": groups}))
     }
@@ -368,7 +452,16 @@ impl<P> Providers<P> {
     pub fn handle(&mut self, e: &Value) -> Result<(), SettingsError> {
         let kind = e.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
         let what = e.get("kind").and_then(Value::as_str).unwrap_or("");
-        if matches!(what, "typed" | "resume" | "answer") {
+        if what == "background_reasoning" {
+            return self.choose_background_effort(e["reasoning"].as_str().unwrap_or(""));
+        }
+        if what == "background_model" {
+            if let (Some(provider), Some(model)) = (e["provider"].as_str(),e["model"].as_str()) {
+                self.choose_background(provider, model)?;
+            }
+            return Ok(());
+        }
+        if matches!(what, "typed" | "resume" | "answer" | "bg_jobs_stop" | "bg_voice" | "interaction_mode") {
             if let Some(f) = &self.input { f(e); }
             return Ok(());
         }
@@ -387,6 +480,7 @@ impl<P> Providers<P> {
                 (self.hand)(none, "");
             }
             self.settings = crate::providers::forget_plan_model(&self.store)?;
+            if self.background_choice().0 == "chatgpt" { self.restore_background(); }
             self.settings.insert("use".into(), json!(using));
             if what == "switch_chatgpt" { self.login(); }
             else { self.post(&tr("Signed out of ChatGPT", &[]), "ok"); }
@@ -402,6 +496,7 @@ impl<P> Providers<P> {
             self.login();
         } else if matches!(what, "set" | "use") {
             let refused = self.set(&kind, &object(e.get("set")))?;
+            if refused.is_empty() && self.background_choice().0 == kind { self.restore_background(); }
             if !refused.is_empty() {
                 self.post(&refused, "error");
             } else if what == "use" || kind == self.using() || e.get("use").is_some_and(kalino_base::py::truthy) {
@@ -429,8 +524,8 @@ impl<P> Providers<P> {
         let cat = self.catalog()?;
         let b = &cat.iter().find(|(k, _)| k == kind).expect("a provider of the catalog").1;
         let given: Cfg = values.iter().filter(|(k, v)| b.fields.iter().any(|f| f.name == k.as_str())
-            || kind == "chatgpt" && matches!((k.as_str(), v.as_str()),
-                ("reasoning", Some("off" | "low" | "medium" | "xhigh")) | ("speed", Some("" | "priority"))))
+            || (k.as_str() == "reasoning" && v.as_str().is_some_and(valid_effort))
+            || (kind == "chatgpt" && k.as_str() == "speed" && matches!(v.as_str(), Some("" | "priority"))))
             .map(|(k, v)| (k.clone(), json!(kalino_base::py::str_of(v).trim()))).collect();
         if let Some(refused) = given.iter().map(|(k, v)| wrong(kind, k, v.as_str().unwrap_or(""))).find(|w| !w.is_empty()) {
             return Ok(refused);
@@ -495,6 +590,7 @@ impl<P> Providers<P> {
         let said = name(kind, &self.config(kind)?, &self.store)?;
         self.active_model = value(&cfg, "model");
         (self.hand)(planner, &said);
+        if let Some(tune) = &self.tune { tune(preferences(&cfg)); }
         let note = if signed.is_empty() {
             tr("The model is now {name}, from the next request on", &[("name", &said)])
         } else {
@@ -557,6 +653,7 @@ impl<P> Providers<P> {
             return Ok(());
         }
         let who = if self.email.is_empty() { tr("your ChatGPT account", &[]) } else { self.email.clone() };
+        if self.background_choice().0 == "chatgpt" { self.restore_background(); }
         self.use_provider("chatgpt", &who)
     }
 

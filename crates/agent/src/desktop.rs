@@ -2,12 +2,146 @@
 
 use crate::action::Action;
 use crate::frame::{Frame, Region};
+use crate::geometry::CloseupCrop;
 use crate::picture::Format;
 use crate::rest::Redraws;
 use crate::wire::{unable, Error, Json};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Optional scroll container telemetry attached to `POST /run` scroll responses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollInfo {
+    pub scrollable: bool,
+    pub before: f64,
+    pub after: f64,
+    pub at_top: bool,
+    pub at_bottom: bool,
+}
+
+impl ScrollInfo {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "scrollable": self.scrollable,
+            "before": self.before,
+            "after": self.after,
+            "at_top": self.at_top,
+            "at_bottom": self.at_bottom,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        Some(Self {
+            scrollable: obj.get("scrollable")?.as_bool()?,
+            before: obj.get("before")?.as_f64()?,
+            after: obj.get("after")?.as_f64()?,
+            at_top: obj.get("at_top")?.as_bool()?,
+            at_bottom: obj.get("at_bottom")?.as_bool()?,
+        })
+    }
+}
+
+/// Live window identity snapshot checked against [`SingleWindowScope`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveWindowState {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub pid_created_at: u64,
+    pub generation: u64,
+    pub alive: bool,
+    pub foreground: bool,
+}
+
+/// Reason why a [`SingleWindowScope`] authorization has become invalid.
+///
+/// Any invalidation must halt scoped execution immediately — never silently fall back to fullscreen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeInvalidReason {
+    EmptyScope,
+    WindowDestroyed,
+    NotForeground,
+    HwndMismatch,
+    PidMismatch,
+    PidReused,
+    GenerationMismatch,
+}
+
+/// Single-window authorization metadata bound to one exact window handle, process lifetime,
+/// and observation generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SingleWindowScope {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub pid_created_at: u64,
+    pub generation: u64,
+}
+
+impl SingleWindowScope {
+    pub const fn new(hwnd: u64, pid: u32, pid_created_at: u64, generation: u64) -> Self {
+        Self {
+            hwnd,
+            pid,
+            pid_created_at,
+            generation,
+        }
+    }
+
+    /// Strict validation against the live window state.
+    ///
+    /// Returns `Err(...)` immediately if the window was destroyed, lost foreground focus,
+    /// its PID was reused, or the generation changed. Never falls back to fullscreen.
+    pub fn validate_against(&self, live: &LiveWindowState) -> Result<(), ScopeInvalidReason> {
+        if self.hwnd == 0 || self.pid == 0 {
+            return Err(ScopeInvalidReason::EmptyScope);
+        }
+        if !live.alive {
+            return Err(ScopeInvalidReason::WindowDestroyed);
+        }
+        if !live.foreground {
+            return Err(ScopeInvalidReason::NotForeground);
+        }
+        if live.hwnd != self.hwnd {
+            return Err(ScopeInvalidReason::HwndMismatch);
+        }
+        if live.pid != self.pid {
+            return Err(ScopeInvalidReason::PidMismatch);
+        }
+        if live.pid_created_at != self.pid_created_at {
+            return Err(ScopeInvalidReason::PidReused);
+        }
+        if live.generation != self.generation {
+            return Err(ScopeInvalidReason::GenerationMismatch);
+        }
+        Ok(())
+    }
+
+    /// Boolean validation check against a live window snapshot.
+    #[inline]
+    pub fn is_valid_against(&self, live: &LiveWindowState) -> bool {
+        self.validate_against(live).is_ok()
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "hwnd": self.hwnd,
+            "pid": self.pid,
+            "pid_created_at": self.pid_created_at,
+            "generation": self.generation,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        Some(Self {
+            hwnd: obj.get("hwnd")?.as_u64()?,
+            pid: obj.get("pid")?.as_u64()?.try_into().ok()?,
+            pid_created_at: obj.get("pid_created_at")?.as_u64()?,
+            generation: obj.get("generation")?.as_u64()?,
+        })
+    }
+}
 
 pub trait Desktop: Send + Sync {
     /// Platforms with an input monitor invalidate actions on takeover until a fresh observation.
@@ -28,6 +162,9 @@ pub trait Desktop: Send + Sync {
     fn quiet(&self) -> Option<Region> { None }
     /// The screen now, without the pointer.
     fn grab(&self) -> Result<Frame, Error>;
+
+    /// Mark observations as transient on the wire, including tiled and pushed frames.
+    fn no_shots(&self) -> bool { false }
     /// Run one action. Never a seq or a wait: the agent runs those itself.
     fn perform(&self, action: &Action) -> Result<(), Error>;
     /// A frame as the host sees it: one pixel a logical unit, the pointer drawn in where it is, shrunk to `width`
@@ -37,6 +174,8 @@ pub trait Desktop: Send + Sync {
     fn encode(&self, picture: &Frame, format: Format) -> Result<Vec<u8>, Error>;
     /// The windows front to back: [{"id", "app", "title", "x", "y", "w", "h", "pid"}], in logical units.
     fn windows(&self) -> Vec<Value>;
+    /// Resolve one explicitly named window under the current scope. No activation.
+    fn background_window(&self, _name: &str) -> Option<Value> { None }
     /// The focused window's id ("" when no window has the focus) and its app's name.
     fn focus(&self) -> (String, String);
     /// The focused window's controls: [{"ref", "role", "label", "value", "frame", "actions", "selected"}].
@@ -48,6 +187,9 @@ pub trait Desktop: Send + Sync {
     /// The overlay: {"status", "label", "ring": [x, y], "box": [x, y, w, h]}, or {} to clear it; {"caption"} the
     /// subtitle; {"chat": {...}} a line of the conversation.
     fn show(&self, what: &Json);
+
+    /// The microphone reported the start of an utterance.
+    fn speech_started(&self) {}
     /// Open a web page in the user's browser (a sign-in); whether it went.
     fn open(&self, url: &str) -> bool;
     /// Whether there is a microphone to stream.
@@ -72,5 +214,73 @@ pub trait Desktop: Send + Sync {
     /// Loopback render stream with optional timestamp (seconds of sample 0 on the shared clock).
     fn playing_timed(&self, take: &mut dyn FnMut(Option<f64>, &[u8]) -> bool) -> Result<(), Error> {
         self.playing(&mut |piece| take(None, piece))
+    }
+    /// Optional scroll telemetry after performing a scroll action. Default returns `None` for backwards compatibility.
+    fn scroll_info(&self, _action: &Action) -> Option<ScrollInfo> { None }
+    /// Whether this desktop implements `GET /closeup?x=..&y=..&w=..&h=..`.
+    fn supports_closeup(&self) -> bool { false }
+    /// Lossless native-pixel close-up crop for logical region `(x, y, w, h)`. Default returns `Ok(None)` (501).
+    fn closeup(&self, _x: f64, _y: f64, _w: f64, _h: f64) -> Result<Option<CloseupCrop>, Error> { Ok(None) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_window_scope_rejects_destroyed_reused_switched_or_empty() {
+        let scope = SingleWindowScope::new(0x1234, 4200, 1_700_000_001, 9);
+        let ok = LiveWindowState {
+            hwnd: 0x1234,
+            pid: 4200,
+            pid_created_at: 1_700_000_001,
+            generation: 9,
+            alive: true,
+            foreground: true,
+        };
+        assert!(scope.is_valid_against(&ok));
+
+        assert_eq!(
+            scope.validate_against(&LiveWindowState { alive: false, ..ok }),
+            Err(ScopeInvalidReason::WindowDestroyed)
+        );
+        assert_eq!(
+            scope.validate_against(&LiveWindowState { foreground: false, ..ok }),
+            Err(ScopeInvalidReason::NotForeground)
+        );
+        assert_eq!(
+            scope.validate_against(&LiveWindowState { hwnd: 0x9999, ..ok }),
+            Err(ScopeInvalidReason::HwndMismatch)
+        );
+        assert_eq!(
+            scope.validate_against(&LiveWindowState { pid: 4201, ..ok }),
+            Err(ScopeInvalidReason::PidMismatch)
+        );
+        assert_eq!(
+            scope.validate_against(&LiveWindowState { pid_created_at: 1_700_000_999, ..ok }),
+            Err(ScopeInvalidReason::PidReused)
+        );
+        assert_eq!(
+            scope.validate_against(&LiveWindowState { generation: 10, ..ok }),
+            Err(ScopeInvalidReason::GenerationMismatch)
+        );
+
+        let empty = SingleWindowScope::new(0, 4200, 1, 1);
+        assert_eq!(empty.validate_against(&ok), Err(ScopeInvalidReason::EmptyScope));
+
+        let parsed = SingleWindowScope::from_json(&scope.to_json()).unwrap();
+        assert_eq!(parsed, scope);
+    }
+
+    #[test]
+    fn scroll_info_json_roundtrip() {
+        let info = ScrollInfo {
+            scrollable: true,
+            before: 0.25,
+            after: 0.6,
+            at_top: false,
+            at_bottom: false,
+        };
+        assert_eq!(ScrollInfo::from_json(&info.to_json()), Some(info));
     }
 }

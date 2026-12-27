@@ -1,5 +1,7 @@
 //! Pure-logic mouse guard policies, fixed-anchor Euclidean deadzone, and agent-action self-trigger suppression.
 
+use crate::lang;
+
 /// Logical pixels (DIP) deadzone in `Relaxed` mode.
 pub const RELAXED_DEADZONE: f64 = 10.0;
 /// Logical pixels (DIP) deadzone in `Strict` mode (legacy 3 DIP behavior).
@@ -11,33 +13,46 @@ pub const SELF_ACTION_GRACE: f64 = 0.15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseGuard {
-    /// New default: 10 DIP fixed-anchor Euclidean deadzone; small bumps do not reset waiting.
-    Relaxed,
+    /// Default: free coexistence — user can freely move and click the mouse without pausing SkyVox;
+    /// SkyVox borrows the cursor briefly on click/scroll and returns it immediately.
+    /// Only explicit stop (Esc / Stop hotkey / Island stop button) halts execution.
+    Coexist,
     /// Ignore all `WM_MOUSEMOVE`; only clicks, wheels, or keys pause/take over.
     ClickOnly,
+    /// 10 DIP fixed-anchor Euclidean deadzone; small bumps do not reset waiting.
+    Relaxed,
     /// Legacy 3 DIP deadzone behavior.
     Strict,
 }
 
 impl Default for MouseGuard {
     fn default() -> Self {
-        MouseGuard::Relaxed
+        MouseGuard::Coexist
     }
 }
 
 impl MouseGuard {
+    pub const ALL: [MouseGuard; 4] = [
+        MouseGuard::Coexist,
+        MouseGuard::ClickOnly,
+        MouseGuard::Relaxed,
+        MouseGuard::Strict,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
-            MouseGuard::Relaxed => "relaxed",
+            MouseGuard::Coexist => "coexist",
             MouseGuard::ClickOnly => "click_only",
+            MouseGuard::Relaxed => "relaxed",
             MouseGuard::Strict => "strict",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "relaxed" => Some(MouseGuard::Relaxed),
+            "coexist" | "free" | "shared" => Some(MouseGuard::Coexist),
             "click_only" => Some(MouseGuard::ClickOnly),
+            "relaxed" => Some(MouseGuard::Relaxed),
             "strict" => Some(MouseGuard::Strict),
             _ => None,
         }
@@ -49,30 +64,54 @@ impl MouseGuard {
 
     pub fn deadzone_dip(self) -> Option<f64> {
         match self {
+            MouseGuard::Coexist => None,
+            MouseGuard::ClickOnly => None,
             MouseGuard::Relaxed => Some(RELAXED_DEADZONE),
             MouseGuard::Strict => Some(STRICT_DEADZONE),
-            MouseGuard::ClickOnly => None,
+        }
+    }
+
+    /// Whether physical clicks and targeted scrolls should briefly borrow and immediately restore
+    /// the user's cursor while politely yielding to active user drags.
+    pub fn borrows_cursor(self) -> bool {
+        matches!(self, MouseGuard::Coexist | MouseGuard::ClickOnly)
+    }
+
+    /// Compact localized label for 4-segment Control Center pickers.
+    pub fn short_label(self) -> String {
+        match self {
+            MouseGuard::Coexist => {
+                if lang::code() == "zh" {
+                    "共生".into()
+                } else {
+                    "Coexist".into()
+                }
+            }
+            MouseGuard::ClickOnly => lang::tr("Click only", &[]),
+            MouseGuard::Relaxed => lang::tr("Relaxed", &[]),
+            MouseGuard::Strict => lang::tr("Strict", &[]),
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MotionOutcome {
-    /// Ignored (within deadzone, throttled, in self-action grace window, or ClickOnly move).
+    /// Ignored (within deadzone, throttled, in self-action grace window, Coexist, or ClickOnly move).
     Ignore,
     /// Intentional pointer move beyond deadzone (`agent.hand.moved(false)` -> WaitForRest).
     PointerMove,
-    /// User click or wheel (`agent.hand.moved(true)` + generation takeover).
+    /// User click, wheel, or interrupting key (`agent.hand.moved(true)` + generation takeover).
     Takeover,
 }
 
-/// Stateful fixed-anchor motion filter shared between the mouse hook and `Input`.
+/// Stateful fixed-anchor motion filter shared between the mouse/keyboard hooks and `Input`.
 #[derive(Clone, Debug)]
 pub struct MotionGuard {
     mode: MouseGuard,
     anchor: Option<(f64, f64)>,
     last_move: f64,
     active_actions: usize,
+    active_keyboard_actions: usize,
     suppress_until: f64,
 }
 
@@ -83,6 +122,7 @@ impl MotionGuard {
             anchor: None,
             last_move: f64::NEG_INFINITY,
             active_actions: 0,
+            active_keyboard_actions: 0,
             suppress_until: f64::NEG_INFINITY,
         }
     }
@@ -119,6 +159,20 @@ impl MotionGuard {
         self.suppress_until = self.suppress_until.max(now + SELF_ACTION_GRACE);
     }
 
+    /// Marks that the agent is actively injecting keyboard text or key combos into the focused window.
+    pub fn begin_keyboard_action(&mut self) {
+        self.active_keyboard_actions += 1;
+    }
+
+    /// Marks the end of an active agent keyboard injection.
+    pub fn end_keyboard_action(&mut self) {
+        self.active_keyboard_actions = self.active_keyboard_actions.saturating_sub(1);
+    }
+
+    pub fn keyboard_active(&self) -> bool {
+        self.active_keyboard_actions > 0
+    }
+
     pub fn in_grace(&self, now: f64) -> bool {
         self.active_actions > 0 || now < self.suppress_until
     }
@@ -153,12 +207,31 @@ impl MotionGuard {
         MotionOutcome::PointerMove
     }
 
-    /// Evaluates a user mouse button press or wheel event. Never suppressed by `ClickOnly` or grace windows.
+    /// Evaluates a user mouse button press or wheel event.
+    /// In `Coexist` mode, user clicks/wheels are ignored so the user can freely browse/click elsewhere.
+    /// In all other modes, presses never get suppressed by `ClickOnly` or grace windows.
     pub fn on_press(&mut self, pos: Option<(f64, f64)>, now: f64) -> MotionOutcome {
         if let Some(p) = pos {
             self.anchor = Some(p);
         }
         self.last_move = now;
+        if self.mode == MouseGuard::Coexist {
+            return MotionOutcome::Ignore;
+        }
+        MotionOutcome::Takeover
+    }
+
+    /// Evaluates a non-hotkey user key press (excluding solo modifiers).
+    /// `Esc` always returns `MotionOutcome::Takeover` in every mode.
+    /// In `Coexist` mode, ordinary typing only yields `Takeover` while SkyVox is actively sending
+    /// keyboard input (`active_keyboard_actions > 0`), so typing in another window never aborts tasks.
+    pub fn on_key(&mut self, is_escape: bool, _now: f64) -> MotionOutcome {
+        if is_escape {
+            return MotionOutcome::Takeover;
+        }
+        if self.mode == MouseGuard::Coexist && self.active_keyboard_actions == 0 {
+            return MotionOutcome::Ignore;
+        }
         MotionOutcome::Takeover
     }
 }

@@ -22,6 +22,10 @@ fn explicit_gateway_and_switches_are_distinct_from_defaults() {
     assert!(inference_overrides(&defaults).is_empty());
     assert_eq!(defaults.speech_source(true), SpeechSource::Embedded);
     for cmd in ["live", "start"] {
+        for level in kalino_models::reply::EFFORTS {
+            let o = parse(&format!("{cmd} --effort {level}"));
+            assert_eq!(o.reasoning.as_deref(), Some(if level == "none" { "off" } else { level }));
+        }
         let o = parse(&format!("{cmd} --qvoice ws://127.0.0.1:8895/ws --fast --think off"));
         assert_eq!(o.speech_source(true), SpeechSource::Gateway("ws://127.0.0.1:8895/ws".into()));
         assert_eq!(o.speech_source(false), SpeechSource::Disabled);
@@ -57,6 +61,12 @@ fn tray_overrides_only_its_field_without_rebuilding_and_logout_preserves_keys() 
     assert_eq!(updates.lock().unwrap()[1].reasoning, "off");
     assert!(!updates.lock().unwrap()[1].fast);
     assert!(!providers::saved("chatgpt", &store).unwrap().contains_key("speed"));
+    for level in ["off","minimal","low","medium","high","xhigh","max"] {
+        menu.handle(&json!({"kind":"set","provider":"chatgpt","set":{"reasoning":level}})).unwrap();
+        assert_eq!(providers::saved("chatgpt", &store).unwrap()["reasoning"], level);
+        assert_eq!(menu.status().unwrap()["reasoning"], level);
+        assert_eq!(updates.lock().unwrap().last().unwrap().reasoning, level);
+    }
     menu.email = "old@example.invalid".into();
     menu.choices.insert("chatgpt".into(), json!(["test"]));
     menu.handle(&json!({"kind":"logout_chatgpt"})).unwrap();

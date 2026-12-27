@@ -63,6 +63,38 @@ pub fn line(status: &Json) -> String {
     }
 }
 
+/// Ordered to match the planner's wire tiers. Old "off" settings mean "none".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningLevel { Off, Minimal, Low, Medium, High, XHigh, Max }
+
+impl ReasoningLevel {
+    pub const ALL: [Self; 7] = [Self::Off, Self::Minimal, Self::Low, Self::Medium, Self::High, Self::XHigh, Self::Max];
+    pub fn as_str(self) -> &'static str {
+        ["off", "minimal", "low", "medium", "high", "xhigh", "max"][self as usize]
+    }
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "none" => Self::Off,
+            "mid" => Self::Medium,
+            s => Self::ALL.into_iter().find(|l| l.as_str() == s).unwrap_or(Self::Low),
+        }
+    }
+    pub fn short_label(self) -> String {
+        let labels = if lang::code() == "zh" { ["关闭", "极低", "低", "中", "高", "极高", "最大"] }
+            else { ["Off", "Min", "Low", "Med", "High", "XHi", "Max"] };
+        labels[self as usize].into()
+    }
+    fn description(self, zh: bool) -> String {
+        let hint = if zh {
+            ["简单指令，尽快回应", "轻量判断和短改写", "日常问答与操作", "多步骤任务", "复杂分析与核对", "深入推理与反复检查", "最复杂的任务，可能耗时更长"]
+        } else {
+            ["Simple commands", "Short edits", "Everyday tasks", "Multi-step work", "Complex analysis", "Detailed review", "Hardest tasks, may take longer"]
+        };
+        let wire = if self == Self::Off { "none" } else { self.as_str() };
+        format!("{} ({wire}) · {}", self.short_label(), hint[self as usize])
+    }
+}
+
 /// The model's part of the menu.
 pub fn entries(status: &Json) -> Vec<Entry> {
     let st = Value::Object(status.clone());
@@ -81,19 +113,64 @@ pub fn entries(status: &Json) -> Vec<Entry> {
     if st.get("groups").and_then(Value::as_array).is_none() {
         return out;
     }
-    out.push(Entry::Sub { title: lang::tr("Pick a model", &[]), checked: false, entries: pick(&st) });
-    if in_use == "chatgpt" && flag(&account, "signed_in") {
-        let choices = [("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("xhigh", "Extra high")];
-        let entries = choices.into_iter().map(|(level, title)| Entry::Item {
-            title: lang::tr(title, &[]), checked: s(&st, "reasoning") == level,
-            act: Some(Act::Post(event(json!({"kind": "set", "provider": "chatgpt", "set": {"reasoning": level}})))),
+    let zh = lang::code() == "zh";
+    let main = ReasoningLevel::parse(st["reasoning"].as_str().unwrap_or("low"));
+    let note = || Entry::Text { tone: "tip".into(), text: if zh {
+        "模型拒绝所选档位时，可能改用兼容档位或默认值。"
+    } else { "Unsupported levels may fall back to a supported level or default." }.into() };
+    out.push(Entry::Header(if zh { "主助手 · 下次请求生效" } else { "Main assistant · next request" }.into()));
+    out.push(Entry::Sub { title: if zh { "主助手模型" } else { "Main model" }.into(), checked: false, entries: pick(&st) });
+    if !in_use.is_empty() {
+        let mut entries: Vec<_> = ReasoningLevel::ALL.into_iter().map(|level| Entry::Item {
+            title: level.description(zh), checked: main == level,
+            act: Some(Act::Post(event(json!({"kind":"set","provider":in_use,"set":{"reasoning":level.as_str()}})))),
         }).collect();
-        out.push(Entry::Sub { title: lang::tr("Reasoning", &[]), checked: false, entries });
+        entries.push(note());
+        let title = if zh { "主助手思考强度" } else { "Main reasoning" };
+        out.push(Entry::Sub { title: format!("{title} · {}", main.short_label()), checked: false, entries });
+    }
+    if in_use == "chatgpt" && flag(&account, "signed_in") {
         let fast = s(&st, "speed") == "priority";
         out.push(Entry::Item { title: lang::tr("Fast mode", &[]), checked: fast,
             act: Some(Act::Post(event(json!({"kind": "set", "provider": "chatgpt",
                                              "set": {"speed": if fast { "" } else { "priority" }}})))) });
     }
+    if let Some(bg) = st.get("background_model") {
+        out.push(Entry::Header(if zh { "后台分身 · 仅影响新任务" } else { "Background · new jobs only" }.into()));
+        let follow = if zh { "跟随主模型" } else { "Follow main model" };
+        let label = if s(bg,"provider").is_empty() { follow.to_owned() }
+            else { format!("{} / {}", s(bg,"provider"), s(bg,"model")) };
+        let choice = |title: &str, provider: &str, model: &str| Entry::Item {
+            title: title.into(), checked: provider == s(bg,"provider") && model == s(bg,"model"),
+            act: Some(Act::Post(event(json!({"kind":"background_model","provider":provider,"model":model})))),
+        };
+        let mut entries = vec![choice(follow, "", "")];
+        let mut under = "";
+        for m in list(&st, "models") {
+            let provider = s(m,"provider");
+            if under != provider {
+                entries.push(Entry::Header(s(m,"title").into()));
+                under = provider;
+            }
+            entries.push(choice(s(m,"model"),provider,s(m,"model")));
+        }
+        let title = if zh { format!("后台分身模型 · {label}") } else { format!("Background model · {label}") };
+        out.push(Entry::Sub { title, checked:false, entries });
+        if let Some(level) = st["background_reasoning"].as_str() {
+            let select = |value: &str, title: String| Entry::Item {
+                title, checked: value == level,
+                act: Some(Act::Post(event(json!({"kind":"background_reasoning","reasoning":value})))),
+            };
+            let follow = format!("{follow} ({})", main.short_label());
+            let mut entries = vec![select("follow",follow.clone())];
+            entries.extend(ReasoningLevel::ALL.into_iter().map(|l|select(l.as_str(), l.description(zh))));
+            entries.push(note());
+            let label = if level == "follow" { follow } else { ReasoningLevel::parse(level).short_label() };
+            let title = if zh { format!("后台分身思考强度 · {label}") } else { format!("Background reasoning · {label}") };
+            out.push(Entry::Sub { title, checked:false, entries });
+        }
+    }
+    out.push(Entry::Header(if zh { "账号与服务商" } else { "Accounts and providers" }.into()));
     if flag(&account, "signed_in") {
         for (kind, title) in [("switch_chatgpt", "Switch ChatGPT account"), ("logout_chatgpt", "Sign out of ChatGPT")] {
             out.push(Entry::Item { title: lang::tr(title, &[]), checked: false,

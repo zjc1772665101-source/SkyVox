@@ -16,7 +16,47 @@ fn failed<T>(what: &str, e: windows::core::Error) -> Result<T, Error> {
     unable(format!("what the computer plays: {what}: {e}"))
 }
 
-use super::mic::{AudioApartment, endpoint_id, friendly_name, now};
+use super::mic::{endpoint_id, friendly_name, now, reg_dword, AudioApartment};
+
+/// Windows `EndpointFormFactor` values for isolated personal audio endpoints (`Headphones = 3`, `Headset = 5`).
+const FORM_FACTOR_HEADPHONES: u32 = 3;
+const FORM_FACTOR_HEADSET: u32 = 5;
+
+/// Classify whether a render endpoint looks like headphones/headset from its `PKEY_AudioEndpoint_FormFactor`
+/// (`3 = Headphones`, `5 = Headset`) or friendly name fallback.
+pub fn is_headphone_form_factor(form_factor: Option<u32>, friendly_label: &str) -> bool {
+    if matches!(form_factor, Some(FORM_FACTOR_HEADPHONES | FORM_FACTOR_HEADSET)) {
+        return true;
+    }
+    let lower = friendly_label.to_lowercase();
+    ["headphone", "headset", "earphone", "earbud", "airpods", "耳机", "头戴"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+/// Probe the current default Windows render endpoint to detect whether headphones/headset are active,
+/// enabling low-latency headphone duplex alignment when user-approved.
+pub fn is_headphone_endpoint() -> bool {
+    let _com = AudioApartment::enter();
+    unsafe {
+        let Ok(devices): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok((_, _, id_str, _)) = output(&devices) else {
+            return false;
+        };
+        let label = friendly_name("Render", &id_str);
+        let form_factor = id_str.rsplit('.').next().and_then(|guid| {
+            let props = format!(
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{guid}\Properties"
+            );
+            reg_dword(&props, "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0")
+        });
+        is_headphone_form_factor(form_factor, &label)
+    }
+}
 
 /// The output programs play media to (`eMultimedia`, falling back to `eConsole`), its wide id, and string id.
 unsafe fn output(devices: &IMMDeviceEnumerator) -> Result<(IMMDevice, Vec<u16>, String, ERole), Error> {

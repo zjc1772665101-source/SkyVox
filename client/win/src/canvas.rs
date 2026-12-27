@@ -6,7 +6,7 @@ use crate::mark::Shape;
 pub type Rgb = (u8, u8, u8);
 
 /// A colour laid over the pixel at `o`, covering `a` of it (0 to 1).
-fn over(canvas: &mut [u8], o: usize, color: Rgb, a: f64) {
+pub(crate) fn over(canvas: &mut [u8], o: usize, color: Rgb, a: f64) {
     let under = &mut canvas[o..o + 4];
     for (k, v) in [color.2, color.1, color.0].iter().enumerate() {
         under[k] = (*v as f64 * a + under[k] as f64 * (1.0 - a)).round() as u8;

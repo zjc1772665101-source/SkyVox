@@ -11,3 +11,6 @@ pub mod local_tools;
 pub mod media;
 pub mod mcp;
 pub mod cua;
+pub mod app_packs;
+pub mod background_session;
+pub mod browser_scope;

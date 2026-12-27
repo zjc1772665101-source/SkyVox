@@ -13,8 +13,8 @@ use crate::island::ascii::{
     segment_label, toggle_badge, wave_cell_color, ShellPalette, BRAND_NAME, BRAND_UPPER,
 };
 use crate::island::hub::{
-    guard_description, hotkey_label, talk_hint, HubHit, HubLayout, HubPage, ReasoningLevel,
-    SettingsLayout,
+    guard_description, hint_for_hit, hotkey_label, talk_hint, HubHit, HubLayout, HubPage,
+    ReasoningLevel, SettingsLayout,
 };
 use crate::island::tokens::{
     reading,
@@ -30,7 +30,6 @@ use crate::island::{
     ApprovalLayout, IslandMode, RectF, ReplyLayout, UpgradedHit, HEADER_HEIGHT,
 };
 use crate::lang;
-use crate::motion::MouseGuard;
 use crate::win::screen::Dib;
 use windows::core::{w, BOOL, HSTRING};
 use windows::Win32::Foundation::RECT;
@@ -40,10 +39,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -60,6 +60,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
 use std::cell::{Ref, RefCell};
 use crate::island::{approval::ApprovalCard, hub::HubSnapshot};
+use crate::settings::UiSkin;
 
 // Each call site has one immutable localized label. The agent chooses its language once.
 macro_rules! label {
@@ -70,14 +71,14 @@ macro_rules! label {
 }
 
 #[derive(Default)]
-struct CachedText {
+pub(super) struct CachedText {
     input: String,
     variant: Option<usize>,
-    output: String,
+    pub(super) output: String,
 }
 
 impl CachedText {
-    fn get(&mut self, input: &str, variant: usize, build: impl FnOnce() -> String) -> &str {
+    pub(super) fn get(&mut self, input: &str, variant: usize, build: impl FnOnce() -> String) -> &str {
         if self.variant != Some(variant) || self.input != input {
             input.clone_into(&mut self.input);
             self.variant = Some(variant);
@@ -99,30 +100,34 @@ struct ShellCacheKey {
     scale_q: i32,
     online: bool,
     palette: u8,
+    skin: u8,
 }
 
 impl ShellCacheKey {
-    fn new(cap: RectF, scale: f64, online: bool, palette: ShellPalette) -> Self {
+    fn new(cap: RectF, scale: f64, online: bool, palette: ShellPalette, skin: u8) -> Self {
         Self {
             w_q: (cap.w * scale).round() as i32,
             h_q: (cap.h * scale).round() as i32,
             scale_q: (scale * 96.0).round() as i32,
             online,
             palette: palette_code(palette),
+            skin,
         }
     }
 }
 
 #[derive(Default)]
-struct HubLabels {
-    model: RefCell<CachedText>,
-    reasoning: [RefCell<CachedText>; 4],
-    guards: [RefCell<CachedText>; 3],
-    asr: [RefCell<CachedText>; 4],
-    qwen_idle: [RefCell<CachedText>; 3],
-    hint: RefCell<CachedText>,
-    keys: [RefCell<CachedText>; 5],
-    keys_alt: [RefCell<CachedText>; 5],
+pub(super) struct HubLabels {
+    pub(super) model: RefCell<CachedText>,
+    pub(super) reasoning: [RefCell<CachedText>; ReasoningLevel::ALL.len()],
+    pub(super) guards: [RefCell<CachedText>; 4],
+    pub(super) asr: [RefCell<CachedText>; 4],
+    pub(super) qwen_idle: [RefCell<CachedText>; 3],
+    pub(super) interaction_modes: [RefCell<CachedText>; 3],
+    pub(super) skins: [RefCell<CachedText>; 2],
+    pub(super) hint: RefCell<CachedText>,
+    pub(super) keys: [RefCell<CachedText>; 5],
+    pub(super) keys_alt: [RefCell<CachedText>; 5],
 }
 
 struct CachedShell {
@@ -136,7 +141,18 @@ struct CachedShell {
 struct Caption {
     text: String,
     stable: usize,
+    skin: UiSkin,
     layout: Option<(IDWriteTextLayout, f64)>,
+}
+
+struct GlassBrushes {
+    feather_card_grad: ID2D1LinearGradientBrush,
+    feather_pill_grad: ID2D1LinearGradientBrush,
+    diag_rim_grad: ID2D1LinearGradientBrush,
+    inner_refract_grad: ID2D1LinearGradientBrush,
+    bead_grad: ID2D1LinearGradientBrush,
+    shimmer_grad: ID2D1LinearGradientBrush,
+    auroras: [[ID2D1RadialGradientBrush; 3]; 4],
 }
 
 pub struct D2dSurface {
@@ -144,22 +160,39 @@ pub struct D2dSurface {
     dwrite: IDWriteFactory,
     caption: RefCell<Caption>,
     fmt_caption: IDWriteTextFormat,
-    factory: ID2D1Factory,
-    rt: ID2D1DCRenderTarget,
-    brush: ID2D1SolidColorBrush,
+    pub(super) factory: ID2D1Factory,
+    pub(super) rt: ID2D1DCRenderTarget,
+    pub(super) brush: ID2D1SolidColorBrush,
     shell_grad: ID2D1LinearGradientBrush,
     shimmer_grad: ID2D1LinearGradientBrush,
-    fmt_body: IDWriteTextFormat,
-    fmt_body_bold: IDWriteTextFormat,
-    fmt_small: IDWriteTextFormat,
-    fmt_small_bold: IDWriteTextFormat,
-    fmt_tiny: IDWriteTextFormat,
-    fmt_title: IDWriteTextFormat,
-    fmt_wrap: IDWriteTextFormat,
-    fmt_mono_bold: IDWriteTextFormat,
-    fmt_mono_sm: IDWriteTextFormat,
-    fmt_mono_xs: IDWriteTextFormat,
-    fmt_mono_title: IDWriteTextFormat,
+    pub(super) glass_feather_card_grad: ID2D1LinearGradientBrush,
+    pub(super) glass_feather_pill_grad: ID2D1LinearGradientBrush,
+    pub(super) glass_diag_rim_grad: ID2D1LinearGradientBrush,
+    pub(super) glass_inner_refract_grad: ID2D1LinearGradientBrush,
+    pub(super) glass_bead_grad: ID2D1LinearGradientBrush,
+    pub(super) glass_shimmer_grad: ID2D1LinearGradientBrush,
+    glass_auroras: [[ID2D1RadialGradientBrush; 3]; 4],
+    pub(super) fmt_body: IDWriteTextFormat,
+    pub(super) fmt_body_bold: IDWriteTextFormat,
+    pub(super) fmt_small: IDWriteTextFormat,
+    pub(super) fmt_small_bold: IDWriteTextFormat,
+    pub(super) fmt_tiny: IDWriteTextFormat,
+    pub(super) fmt_title: IDWriteTextFormat,
+    pub(super) glass_title: IDWriteTextFormat,
+    pub(super) glass_body: IDWriteTextFormat,
+    pub(super) glass_label: IDWriteTextFormat,
+    pub(super) glass_caption: IDWriteTextFormat,
+    pub(super) glass_key: IDWriteTextFormat,
+    pub(super) glass_hero: IDWriteTextFormat,
+    pub(super) glass_wrap: IDWriteTextFormat,
+    pub(super) glass_ocean_fmt: IDWriteTextFormat,
+    pub(super) glass_ocean_pill_fmt: IDWriteTextFormat,
+    glass_live: IDWriteTextFormat,
+    pub(super) fmt_wrap: IDWriteTextFormat,
+    pub(super) fmt_mono_bold: IDWriteTextFormat,
+    pub(super) fmt_mono_sm: IDWriteTextFormat,
+    pub(super) fmt_mono_xs: IDWriteTextFormat,
+    pub(super) fmt_mono_title: IDWriteTextFormat,
     last_shell_key: Option<ShellCacheKey>,
     cached_shell: Option<CachedShell>,
     shell: RefCell<ParticleRim>,
@@ -167,15 +200,16 @@ pub struct D2dSurface {
     cards: [RefCell<ParticleRim>; 2],
     wide: RefCell<Vec<u16>>,
     bar: RefCell<String>,
-    status: RefCell<CachedText>,
-    counter: RefCell<CachedText>,
-    effort: RefCell<CachedText>,
-    approval_labels: RefCell<Option<(ApprovalCard, String, String, String)>>,
-    hub_text: HubLabels,
-    settings: RefCell<Option<(HubSnapshot, String, SettingsLayout)>>,
+    pub(super) status: RefCell<CachedText>,
+    pub(super) counter: RefCell<CachedText>,
+    pub(super) effort: RefCell<CachedText>,
+    pub(super) approval_labels: RefCell<Option<(ApprovalCard, String, String, String)>>,
+    pub(super) hub_text: HubLabels,
+    pub(super) settings: RefCell<Option<(HubSnapshot, String, SettingsLayout)>>,
+    pub(super) ocean: RefCell<crate::island::ocean::OceanEngine>,
 }
 
-fn color(rgb: Rgb, alpha: f64) -> D2D1_COLOR_F {
+pub(super) fn color(rgb: Rgb, alpha: f64) -> D2D1_COLOR_F {
     let c = RgbaF::from_rgb(rgb, alpha.clamp(0.0, 1.0) as f32);
     D2D1_COLOR_F {
         r: c.r,
@@ -185,7 +219,7 @@ fn color(rgb: Rgb, alpha: f64) -> D2D1_COLOR_F {
     }
 }
 
-fn rect_f(x: f64, y: f64, w: f64, h: f64) -> D2D_RECT_F {
+pub(super) fn rect_f(x: f64, y: f64, w: f64, h: f64) -> D2D_RECT_F {
     D2D_RECT_F {
         left: x as f32,
         top: y as f32,
@@ -194,7 +228,7 @@ fn rect_f(x: f64, y: f64, w: f64, h: f64) -> D2D_RECT_F {
     }
 }
 
-fn rrect(x: f64, y: f64, w: f64, h: f64, rad: f64) -> D2D1_ROUNDED_RECT {
+pub(super) fn rrect(x: f64, y: f64, w: f64, h: f64, rad: f64) -> D2D1_ROUNDED_RECT {
     let r = (rad as f32)
         .min((w as f32) * 0.5)
         .min((h as f32) * 0.5)
@@ -264,6 +298,131 @@ fn make_format(
     }
 }
 
+fn create_glass_brushes(rt: &ID2D1DCRenderTarget) -> Result<GlassBrushes, String> {
+    use crate::island::tokens::glass::{ACCENT_BLUE, ACCENT_CYAN};
+    let grad_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: Vector2::new(0.0, 0.0),
+        endPoint: Vector2::new(0.0, 1.0),
+    };
+    unsafe {
+        // Maintain contrast through the last line of type, then release the tint at the lip.
+        let stop = |(position, rgb, alpha): (f64, Rgb, f64)| D2D1_GRADIENT_STOP {
+            position: position as f32, color: color(rgb, alpha),
+        };
+        let feather_card_stops = crate::island::tokens::glass::PANEL_TINT.map(stop);
+        let feather_card_coll = rt
+            .CreateGradientStopCollection(&feather_card_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .map_err(|e| format!("CreateGradientStopCollection(glass_feather_card) failed: {e}"))?;
+        let feather_card_grad = rt
+            .CreateLinearGradientBrush(&grad_props, None, &feather_card_coll)
+            .map_err(|e| format!("CreateLinearGradientBrush(glass_feather_card) failed: {e}"))?;
+
+        // 1b. Compact pill clear tinted glass (sunglasses-clear, crisp ink without frosted haze)
+        let feather_pill_stops = crate::island::tokens::glass::PILL_TINT.map(stop);
+        let feather_pill_coll = rt
+            .CreateGradientStopCollection(&feather_pill_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .map_err(|e| format!("CreateGradientStopCollection(glass_feather_pill) failed: {e}"))?;
+        let feather_pill_grad = rt
+            .CreateLinearGradientBrush(&grad_props, None, &feather_pill_coll)
+            .map_err(|e| format!("CreateLinearGradientBrush(glass_feather_pill) failed: {e}"))?;
+
+        // 2. Diagonal Fresnel specular rim (top-left bright ice catchlight -> invisible mid-sides -> bottom-right caustic bounce)
+        let diag_rim_stops = [
+            D2D1_GRADIENT_STOP { position: 0.00, color: color(WHITE, 0.78) },
+            D2D1_GRADIENT_STOP { position: 0.16, color: color(WHITE, 0.34) },
+            D2D1_GRADIENT_STOP { position: 0.42, color: color(WHITE, 0.04) },
+            D2D1_GRADIENT_STOP { position: 0.58, color: color(WHITE, 0.04) },
+            D2D1_GRADIENT_STOP { position: 0.84, color: color(WHITE, 0.28) },
+            D2D1_GRADIENT_STOP { position: 1.00, color: color(WHITE, 0.68) },
+        ];
+        let diag_rim_coll = rt
+            .CreateGradientStopCollection(&diag_rim_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .map_err(|e| format!("CreateGradientStopCollection(glass_diag_rim) failed: {e}"))?;
+        let diag_rim_grad = rt
+            .CreateLinearGradientBrush(&grad_props, None, &diag_rim_coll)
+            .map_err(|e| format!("CreateLinearGradientBrush(glass_diag_rim) failed: {e}"))?;
+
+        // 3. Subtle chromatic inner lensing bevel (thin refractive band 2dp inside the corners)
+        let inner_refract_stops = [
+            D2D1_GRADIENT_STOP { position: 0.00, color: color(ACCENT_CYAN, 0.26) },
+            D2D1_GRADIENT_STOP { position: 0.22, color: color(WHITE, 0.06) },
+            D2D1_GRADIENT_STOP { position: 0.50, color: color(WHITE, 0.0) },
+            D2D1_GRADIENT_STOP { position: 0.78, color: color(WHITE, 0.05) },
+            D2D1_GRADIENT_STOP { position: 1.00, color: color(ACCENT_BLUE, 0.24) },
+        ];
+        let inner_refract_coll = rt
+            .CreateGradientStopCollection(&inner_refract_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .map_err(|e| format!("CreateGradientStopCollection(glass_inner_refract) failed: {e}"))?;
+        let inner_refract_grad = rt
+            .CreateLinearGradientBrush(&grad_props, None, &inner_refract_coll)
+            .map_err(|e| format!("CreateLinearGradientBrush(glass_inner_refract) failed: {e}"))?;
+
+        // 4. Borderless water-droplet sheen for active pill / hover lift (zero hard outline)
+        let bead_stops = [
+            D2D1_GRADIENT_STOP { position: 0.00, color: color(WHITE, 0.22) },
+            D2D1_GRADIENT_STOP { position: 0.35, color: color(WHITE, 0.10) },
+            D2D1_GRADIENT_STOP { position: 0.75, color: color(WHITE, 0.06) },
+            D2D1_GRADIENT_STOP { position: 1.00, color: color(WHITE, 0.14) },
+        ];
+        let bead_coll = rt
+            .CreateGradientStopCollection(&bead_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .map_err(|e| format!("CreateGradientStopCollection(glass_bead) failed: {e}"))?;
+        let bead_grad = rt
+            .CreateLinearGradientBrush(&grad_props, None, &bead_coll)
+            .map_err(|e| format!("CreateLinearGradientBrush(glass_bead) failed: {e}"))?;
+
+        // 5. Cool clear-prism shimmer sweep for Thinking
+        let shimmer_stops = [
+            D2D1_GRADIENT_STOP { position: 0.00, color: color(ACCENT_BLUE, 0.0) },
+            D2D1_GRADIENT_STOP { position: 0.32, color: color(ACCENT_CYAN, 0.42) },
+            D2D1_GRADIENT_STOP { position: 0.50, color: color(WHITE, 0.85) },
+            D2D1_GRADIENT_STOP { position: 0.68, color: color(ACCENT_BLUE, 0.38) },
+            D2D1_GRADIENT_STOP { position: 1.00, color: color(ACCENT_BLUE, 0.0) },
+        ];
+        let shimmer_coll = rt
+            .CreateGradientStopCollection(&shimmer_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .map_err(|e| format!("CreateGradientStopCollection(glass_shimmer) failed: {e}"))?;
+        let shimmer_grad = rt
+            .CreateLinearGradientBrush(&grad_props, None, &shimmer_coll)
+            .map_err(|e| format!("CreateLinearGradientBrush(glass_shimmer) failed: {e}"))?;
+
+        // 6. Pre-built radial aurora glow brushes (4 presets × 3 glows) for zero per-frame allocs
+        let make_radial = |rgb: Rgb| -> Result<ID2D1RadialGradientBrush, String> {
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.00, color: color(rgb, 0.90) },
+                D2D1_GRADIENT_STOP { position: 0.48, color: color(rgb, 0.32) },
+                D2D1_GRADIENT_STOP { position: 1.00, color: color(rgb, 0.0) },
+            ];
+            let coll = rt
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                .map_err(|e| format!("CreateGradientStopCollection(aurora) failed: {e}"))?;
+            let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: Vector2::new(0.0, 0.0),
+                gradientOriginOffset: Vector2::new(0.0, 0.0),
+                radiusX: 100.0,
+                radiusY: 100.0,
+            };
+            rt.CreateRadialGradientBrush(&rprops, None, &coll)
+                .map_err(|e| format!("CreateRadialGradientBrush(aurora) failed: {e}"))
+        };
+        let make_group = |g: usize| -> Result<[ID2D1RadialGradientBrush; 3], String> {
+            let cols = super::d2d_glass::aurora_preset_colors(g);
+            Ok([make_radial(cols[0])?, make_radial(cols[1])?, make_radial(cols[2])?])
+        };
+        let auroras = [make_group(0)?, make_group(1)?, make_group(2)?, make_group(3)?];
+
+        Ok(GlassBrushes {
+            feather_card_grad,
+            feather_pill_grad,
+            diag_rim_grad,
+            inner_refract_grad,
+            bead_grad,
+            shimmer_grad,
+            auroras,
+        })
+    }
+}
+
 fn create_rt(
     factory: &ID2D1Factory,
 ) -> Result<
@@ -272,6 +431,7 @@ fn create_rt(
         ID2D1SolidColorBrush,
         ID2D1LinearGradientBrush,
         ID2D1LinearGradientBrush,
+        GlassBrushes,
     ),
     String,
 > {
@@ -355,13 +515,15 @@ fn create_rt(
             .CreateLinearGradientBrush(&grad_props, None, &shimmer_coll)
             .map_err(|e| format!("CreateLinearGradientBrush(shimmer) failed: {e}"))?;
 
-        Ok((rt, brush, shell_grad, shimmer_grad))
+        let glass = create_glass_brushes(&rt)?;
+
+        Ok((rt, brush, shell_grad, shimmer_grad, glass))
     }
 }
 
 use super::palette_for_mode;
 
-fn palette_code(p: ShellPalette) -> u8 {
+pub(super) fn palette_code(p: ShellPalette) -> u8 {
     match p {
         ShellPalette::Nebula => 0,
         ShellPalette::Emerald => 1,
@@ -379,7 +541,7 @@ impl D2dSurface {
                 .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
-            let (rt, brush, shell_grad, shimmer_grad) = create_rt(&factory)?;
+            let (rt, brush, shell_grad, shimmer_grad, glass) = create_rt(&factory)?;
 
             let text_family = if has_font_family(&dwrite, FONT_CJK) {
                 FONT_CJK
@@ -406,6 +568,16 @@ impl D2dSurface {
                 make_format(&dwrite, text_family, 12.5, DWRITE_FONT_WEIGHT_MEDIUM, false)?;
             let fmt_title =
                 make_format(&dwrite, text_family, 16.0, DWRITE_FONT_WEIGHT_BOLD, false)?;
+            let display = ["Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI"]
+                .into_iter().find(|f| has_font_family(&dwrite, f)).unwrap_or(text_family);
+            let reading = ["Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI"]
+                .into_iter().find(|f| has_font_family(&dwrite, f)).unwrap_or(text_family);
+            let glass_hero = make_format(&dwrite, display, 25.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let glass_title = make_format(&dwrite, display, 18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let glass_body = make_format(&dwrite, reading, 15.0, DWRITE_FONT_WEIGHT_MEDIUM, false)?;
+            let glass_label = make_format(&dwrite, reading, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let glass_caption = make_format(&dwrite, reading, 13.0, DWRITE_FONT_WEIGHT_MEDIUM, false)?;
+            let glass_key = make_format(&dwrite, reading, 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
             let fmt_wrap =
                 make_format(&dwrite, text_family, 15.0, DWRITE_FONT_WEIGHT_MEDIUM, true)?;
 
@@ -417,9 +589,19 @@ impl D2dSurface {
                 make_format(&dwrite, mono_family, 10.0, DWRITE_FONT_WEIGHT_BOLD, false)?;
             let fmt_mono_title =
                 make_format(&dwrite, mono_family, 15.0, DWRITE_FONT_WEIGHT_BOLD, false)?;
+            let glass_ocean_fmt =
+                make_format(&dwrite, mono_family, 7.6, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let glass_ocean_pill_fmt =
+                make_format(&dwrite, mono_family, 6.2, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?;
+            let _ = glass_ocean_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = glass_ocean_pill_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
 
             Ok(Self {
                 scale: 1.0,
+                glass_live: make_format(&dwrite, reading, 16.0, DWRITE_FONT_WEIGHT_MEDIUM, false)?,
+                glass_wrap: make_format(&dwrite, reading, 15.0, DWRITE_FONT_WEIGHT_MEDIUM, true)?,
+                glass_ocean_fmt,
+                glass_ocean_pill_fmt,
                 fmt_caption: make_format(&dwrite, text_family, 16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
                 dwrite,
                 caption: Default::default(),
@@ -428,12 +610,21 @@ impl D2dSurface {
                 brush,
                 shell_grad,
                 shimmer_grad,
+                glass_feather_card_grad: glass.feather_card_grad,
+                glass_feather_pill_grad: glass.feather_pill_grad,
+                glass_diag_rim_grad: glass.diag_rim_grad,
+                glass_inner_refract_grad: glass.inner_refract_grad,
+                glass_bead_grad: glass.bead_grad,
+                glass_shimmer_grad: glass.shimmer_grad,
+                glass_auroras: glass.auroras,
                 fmt_body,
                 fmt_body_bold,
                 fmt_small,
                 fmt_small_bold,
                 fmt_tiny,
                 fmt_title,
+                glass_title, glass_body, glass_label, glass_caption, glass_key,
+                glass_hero,
                 fmt_wrap,
                 fmt_mono_bold,
                 fmt_mono_sm,
@@ -452,29 +643,42 @@ impl D2dSurface {
                 approval_labels: Default::default(),
                 hub_text: Default::default(),
                 settings: Default::default(),
+                ocean: RefCell::new(crate::island::ocean::OceanEngine::new(0x51A4_2B90)),
             })
         }
     }
 
     fn recreate_target(&mut self) -> Result<(), String> {
-        let (rt, brush, shell_grad, shimmer_grad) = create_rt(&self.factory)?;
+        let (rt, brush, shell_grad, shimmer_grad, glass) = create_rt(&self.factory)?;
         self.rt = rt;
         self.brush = brush;
         self.shell_grad = shell_grad;
         self.shimmer_grad = shimmer_grad;
+        self.glass_feather_card_grad = glass.feather_card_grad;
+        self.glass_feather_pill_grad = glass.feather_pill_grad;
+        self.glass_diag_rim_grad = glass.diag_rim_grad;
+        self.glass_inner_refract_grad = glass.inner_refract_grad;
+        self.glass_bead_grad = glass.bead_grad;
+        self.glass_shimmer_grad = glass.shimmer_grad;
+        self.glass_auroras = glass.auroras;
         self.caption.get_mut().layout = None;
         self.cached_shell = None;
         self.last_shell_key = None;
         Ok(())
     }
 
-    fn set_color(&self, rgb: Rgb, alpha: f64) {
+    pub(super) fn aurora_brush_for(&self, palette: ShellPalette, slot: usize) -> &ID2D1RadialGradientBrush {
+        let group = super::d2d_glass::aurora_group_index(palette);
+        &self.glass_auroras[group][slot.min(2)]
+    }
+
+    pub(super) fn set_color(&self, rgb: Rgb, alpha: f64) {
         unsafe {
             self.brush.SetColor(&color(rgb, alpha));
         }
     }
 
-    fn fill_rr(&self, r: RectF, rad: f64, rgb: Rgb, alpha: f64) {
+    pub(super) fn fill_rr(&self, r: RectF, rad: f64, rgb: Rgb, alpha: f64) {
         if alpha <= 0.002 || r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
@@ -498,7 +702,7 @@ impl D2dSurface {
         }
     }
 
-    fn fill_circle(&self, cx: f64, cy: f64, rad: f64, rgb: Rgb, alpha: f64) {
+    pub(super) fn fill_circle(&self, cx: f64, cy: f64, rad: f64, rgb: Rgb, alpha: f64) {
         if alpha <= 0.002 || rad <= 0.0 {
             return;
         }
@@ -517,7 +721,7 @@ impl D2dSurface {
         Ref::map(self.bar.borrow(), String::as_str)
     }
 
-    fn draw_text(
+    pub(super) fn draw_text(
         &self,
         text: &str,
         fmt: &IDWriteTextFormat,
@@ -553,20 +757,24 @@ impl D2dSurface {
 
     // Shape stable and changing speech together. A colored UTF-16 range preserves kerning,
     // spaces and fallback advances. Only recognition changes invalidate the cached layout.
-    fn paint_caption(&self, text: &str, ctx: &RenderContext<'_>, r: RectF) {
+    pub(super) fn paint_caption(&self, text: &str, ctx: &RenderContext<'_>, r: RectF) {
         let text = text.trim();
         let stable = ctx.caption_stable.len();
         let mut cache = self.caption.borrow_mut();
-        if cache.layout.is_none() || cache.text != text || cache.stable != stable {
+        let skin = ctx.hub_snap.skin;
+        let glass = skin == UiSkin::LiquidGlass;
+        if cache.layout.is_none() || cache.text != text || cache.stable != stable || cache.skin != skin {
             let mut units = self.wide.borrow_mut();
             units.clear();
             units.extend(text.encode_utf16());
             let build = || unsafe {
-                let layout = self.dwrite.CreateTextLayout(&units, &self.fmt_caption, 1_000_000.0, 32.0).ok()?;
+                let fmt = if glass { &self.glass_live } else { &self.fmt_caption };
+                let layout = self.dwrite.CreateTextLayout(&units, fmt, 1_000_000.0, 32.0).ok()?;
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 layout.GetMetrics(&mut metrics).ok()?;
                 if !ctx.caption_live.is_empty() && text.strip_prefix(ctx.caption_stable) == Some(ctx.caption_live) {
-                    let live = self.rt.CreateSolidColorBrush(&color(ACCENT_SHIMMER, 1.0), None).ok()?;
+                    let ink = if glass { crate::island::tokens::glass::ACCENT_CYAN } else { ACCENT_SHIMMER };
+                    let live = self.rt.CreateSolidColorBrush(&color(ink, 1.0), None).ok()?;
                     let start = ctx.caption_stable.encode_utf16().count() as u32;
                     layout.SetDrawingEffect(&live, DWRITE_TEXT_RANGE {
                         startPosition: start, length: units.len() as u32 - start,
@@ -577,6 +785,7 @@ impl D2dSurface {
             cache.layout = build();
             text.clone_into(&mut cache.text);
             cache.stable = stable;
+            cache.skin = skin;
         }
         let Some((layout, width)) = &cache.layout else {
             self.draw_text(text, &self.fmt_title, r, TEXT_PRIMARY, 1.0, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -679,8 +888,9 @@ impl D2dSurface {
         scale: f64,
         online: bool,
         palette: ShellPalette,
+        skin: UiSkin,
     ) {
-        let key = ShellCacheKey::new(cap, scale, online, palette);
+        let key = ShellCacheKey::new(cap, scale, online, palette, skin.code());
         if self.cached_shell.as_ref().is_some_and(|c| c.key == key) {
             self.last_shell_key = Some(key);
             return;
@@ -733,7 +943,12 @@ impl D2dSurface {
                 w: cap.w,
                 h: cap.h,
             };
-            self.render_shell_into(&offscreen, local_cap, online, palette, 1.0);
+            match skin {
+                UiSkin::Ascii => self.render_shell_into(&offscreen, local_cap, online, palette, 1.0),
+                UiSkin::LiquidGlass => {
+                    self.render_glass_shell_into(&offscreen, local_cap, online, palette, 1.0)
+                }
+            }
             if offscreen.EndDraw(None, None).is_ok() {
                 if let Ok(bitmap) = offscreen.GetBitmap() {
                     self.cached_shell = Some(CachedShell {
@@ -747,6 +962,39 @@ impl D2dSurface {
         }
     }
 
+    pub(super) fn draw_cached_or_live_shell(
+        &self,
+        cap: RectF,
+        scale: f64,
+        online: bool,
+        palette: ShellPalette,
+        master: f64,
+        skin_code: u8,
+    ) {
+        let key = ShellCacheKey::new(cap, scale, online, palette, skin_code);
+        if let Some(cached) = self.cached_shell.as_ref().filter(|c| c.key == key) {
+            let dst = rect_f(
+                self.snap(cap.x) - self.snap(CACHE_PAD_L),
+                self.snap(cap.y) - self.snap(CACHE_PAD_T),
+                cached.w_dp,
+                cached.h_dp,
+            );
+            unsafe {
+                self.rt.DrawBitmap(
+                    &cached.bitmap,
+                    Some(&dst),
+                    master.clamp(0.0, 1.0) as f32,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
+            }
+        } else if skin_code == UiSkin::LiquidGlass.code() {
+            self.render_glass_shell_into(&self.rt, cap, online, palette, master);
+        } else {
+            self.render_shell_into(&self.rt, cap, online, palette, master);
+        }
+    }
+
     fn paint_shell(
         &self,
         cap: RectF,
@@ -757,26 +1005,7 @@ impl D2dSurface {
         phase: f64,
         reduced_motion: bool,
     ) {
-        let key = ShellCacheKey::new(cap, scale, online, palette);
-        if let Some(cached) = self.cached_shell.as_ref().filter(|c| c.key == key) {
-                let dst = rect_f(
-                    self.snap(cap.x) - self.snap(CACHE_PAD_L),
-                    self.snap(cap.y) - self.snap(CACHE_PAD_T),
-                    cached.w_dp,
-                    cached.h_dp,
-                );
-                unsafe {
-                    self.rt.DrawBitmap(
-                        &cached.bitmap,
-                        Some(&dst),
-                        master.clamp(0.0, 1.0) as f32,
-                        D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                        None,
-                    );
-                }
-        } else {
-            self.render_shell_into(&self.rt, cap, online, palette, master);
-        }
+        self.draw_cached_or_live_shell(cap, scale, online, palette, master, UiSkin::Ascii.code());
 
         if cap.h >= 70.0 && cap.w >= 180.0 {
             let alert = palette == ShellPalette::Approval;
@@ -2168,108 +2397,16 @@ impl D2dSurface {
                 .PushAxisAlignedClip(&rect_f(vp.x, vp.y, vp.w, vp.h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
         if let Some(segs) = layout.asr_segs {
-            let slot = absolute(RectF {
-                x: segs[0].1.x,
-                y: segs[0].1.y,
-                w: segs[0].1.w * 4.0,
-                h: segs[0].1.h,
-            });
-            if slot.y < vp.y + vp.h && slot.y + slot.h > vp.y {
-                self.paint_ascii_chip(
-                    slot,
-                    12.0,
-                    BG_OBSIDIAN,
-                    0.92,
-                    ACCENT_NEBULA_DEEP,
-                    0.46,
-                    a,
-                );
-                for (idx, (backend, r_local)) in segs.into_iter().enumerate() {
-                    let r = RectF {
-                        x: cap.x + r_local.x + 2.0,
-                        y: cap.y + r_local.y + 2.0,
-                        w: r_local.w - 4.0,
-                        h: r_local.h - 4.0,
-                    };
-                    let selected = snap.asr_backend == backend;
-                    let hot = hovered(HubHit::AsrBackend(backend));
-                    if selected {
-                        self.paint_ascii_chip(
-                            r,
-                            10.0,
-                            ACCENT_SHIMMER,
-                            CARD_SELECTED_ALPHA,
-                            ACCENT_SHIMMER,
-                            0.52,
-                            a,
-                        );
-                    } else if hot {
-                        self.fill_rr(r, 10.0, ACCENT_NEBULA, CARD_HOVER_ALPHA * a);
-                    }
-                    let mut cache = self.hub_text.asr[idx].borrow_mut();
-                    let lbl = cache.get("", selected as usize, || segment_label(backend.label(), selected));
-                    self.draw_text(
-                        lbl,
-                        if selected { &self.fmt_tiny } else { &self.fmt_tiny },
-                        r,
-                        if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                        0.98 * a,
-                        DWRITE_TEXT_ALIGNMENT_CENTER,
-                    );
-                }
-            }
+            self.paint_ascii_segments(segs, &self.hub_text.asr, snap.asr_backend, |v| v.label(), HubHit::AsrBackend, cap, vp, ctx, a);
         }
         if let Some(segs) = layout.qwen_idle_segs {
-            let slot = absolute(RectF {
-                x: segs[0].1.x,
-                y: segs[0].1.y,
-                w: segs[0].1.w * 3.0,
-                h: segs[0].1.h,
-            });
-            if slot.y < vp.y + vp.h && slot.y + slot.h > vp.y {
-                self.paint_ascii_chip(
-                    slot,
-                    12.0,
-                    BG_OBSIDIAN,
-                    0.92,
-                    ACCENT_NEBULA_DEEP,
-                    0.46,
-                    a,
-                );
-                for (idx, (policy, r_local)) in segs.into_iter().enumerate() {
-                    let r = RectF {
-                        x: cap.x + r_local.x + 2.0,
-                        y: cap.y + r_local.y + 2.0,
-                        w: r_local.w - 4.0,
-                        h: r_local.h - 4.0,
-                    };
-                    let selected = snap.qwen_idle_policy == policy;
-                    let hot = hovered(HubHit::QwenIdlePolicy(policy));
-                    if selected {
-                        self.paint_ascii_chip(
-                            r,
-                            10.0,
-                            ACCENT_SHIMMER,
-                            CARD_SELECTED_ALPHA,
-                            ACCENT_SHIMMER,
-                            0.52,
-                            a,
-                        );
-                    } else if hot {
-                        self.fill_rr(r, 10.0, ACCENT_NEBULA, CARD_HOVER_ALPHA * a);
-                    }
-                    let mut cache = self.hub_text.qwen_idle[idx].borrow_mut();
-                    let lbl = cache.get(policy.label(), selected as usize, || segment_label(policy.label(), selected));
-                    self.draw_text(
-                        lbl,
-                        &self.fmt_tiny,
-                        r,
-                        if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
-                        0.98 * a,
-                        DWRITE_TEXT_ALIGNMENT_CENTER,
-                    );
-                }
-            }
+            self.paint_ascii_segments(segs, &self.hub_text.qwen_idle, snap.qwen_idle_policy, |v| v.label(), HubHit::QwenIdlePolicy, cap, vp, ctx, a);
+        }
+        if let Some(segs) = layout.interaction_mode_segs {
+            self.paint_ascii_segments(segs, &self.hub_text.interaction_modes, snap.interaction_mode, |v| v.label(), HubHit::InteractionMode, cap, vp, ctx, a);
+        }
+        if let Some(segs) = layout.skin_segs {
+            self.paint_ascii_segments(segs, &self.hub_text.skins, snap.skin, |v| v.label(), HubHit::Skin, cap, vp, ctx, a);
         }
         if let Some(btns) = layout.hotkey_alt_btns {
             let zh = lang::code() == "zh";
@@ -2398,10 +2535,25 @@ impl D2dSurface {
                 );
             }
 
-            let toggle = matches!(row.hit, Some(HubHit::ToggleIsland | HubHit::TogglePanel));
+            let toggle = matches!(
+                row.hit,
+                Some(
+                    HubHit::ToggleIsland
+                        | HubHit::TogglePanel
+                        | HubHit::TogglePrivacyBlackout
+                        | HubHit::ToggleNoShots
+                        | HubHit::ToggleEarcons
+                        | HubHit::ToggleTts
+                        | HubHit::ToggleSingleWindow
+                )
+            );
             let space = if toggle {
                 72.0
-            } else if row.is_note {
+            } else if row.hit == Some(HubHit::StopBgJobs) {
+                54.0
+            } else if row.hit == Some(HubHit::RunDiagnostics) {
+                58.0
+            } else if row.is_note && !row.detail.is_empty() {
                 108.0
             } else if matches!(row.hit, Some(HubHit::Hotkey(_))) {
                 (r.w * 0.56).min(164.0)
@@ -2409,7 +2561,7 @@ impl D2dSurface {
                 16.0
             } else if row.hit == Some(HubHit::CheckUpdate) {
                 78.0
-            } else if row.hit == Some(HubHit::Models) {
+            } else if matches!(row.hit, Some(HubHit::Models | HubHit::EditInstructions)) {
                 r.w * 0.49
             } else if row.detail.is_empty() {
                 0.0
@@ -2512,9 +2664,7 @@ impl D2dSurface {
                     &row.detail,
                     if row.is_note || row.hit == Some(HubHit::CheckUpdate) { &self.fmt_tiny } else { &self.fmt_mono_sm },
                     detail,
-                    if row.hit == Some(HubHit::ConfigureCustomStt) {
-                        if hot { TEXT_PRIMARY } else { ACCENT_SHIMMER }
-                    } else if row.warning || hot {
+                    if row.warning || hot {
                         accent
                     } else {
                         TEXT_SECONDARY
@@ -2542,6 +2692,107 @@ impl D2dSurface {
                 a * 0.55,
             );
         }
+        self.paint_ascii_hint_bar(cap, layout.hint_bar, ctx, a);
+    }
+
+    /// A row of choices in one slot, the current one raised.
+    fn paint_ascii_segments<T: Copy + PartialEq, const N: usize>(
+        &self,
+        segs: [(T, RectF); N],
+        labels: &[RefCell<CachedText>; N],
+        current: T,
+        label: fn(T) -> &'static str,
+        hit: fn(T) -> HubHit,
+        cap: RectF,
+        vp: RectF,
+        ctx: &RenderContext<'_>,
+        a: f64,
+    ) {
+        let first = segs[0].1;
+        let slot = RectF { x: cap.x + first.x, y: cap.y + first.y, w: first.w * N as f64, h: first.h };
+        if slot.y >= vp.y + vp.h || slot.y + slot.h <= vp.y {
+            return;
+        }
+        self.paint_ascii_chip(slot, 12.0, BG_OBSIDIAN, 0.92, ACCENT_NEBULA_DEEP, 0.46, a);
+        for ((value, r_local), text) in segs.into_iter().zip(labels) {
+            let r = RectF {
+                x: cap.x + r_local.x + 2.0,
+                y: cap.y + r_local.y + 2.0,
+                w: r_local.w - 4.0,
+                h: r_local.h - 4.0,
+            };
+            let selected = current == value;
+            if selected {
+                self.paint_ascii_chip(r, 10.0, ACCENT_SHIMMER, CARD_SELECTED_ALPHA, ACCENT_SHIMMER, 0.52, a);
+            } else if ctx.hovered == UpgradedHit::Hub(hit(value)) {
+                self.fill_rr(r, 10.0, ACCENT_NEBULA, CARD_HOVER_ALPHA * a);
+            }
+            let mut text = text.borrow_mut();
+            self.draw_text(
+                text.get(label(value), selected as usize, || segment_label(label(value), selected)),
+                &self.fmt_tiny,
+                r,
+                if selected { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                0.98 * a,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+        }
+    }
+
+    fn paint_ascii_hint_bar(&self, cap: RectF, bar_local: RectF, ctx: &RenderContext<'_>, master: f64) {
+        if bar_local.h <= 1.0 || bar_local.w <= 12.0 {
+            return;
+        }
+        let bar = RectF {
+            x: cap.x + bar_local.x,
+            y: cap.y + bar_local.y,
+            w: bar_local.w,
+            h: bar_local.h,
+        };
+        let hovered_hit = match ctx.hovered {
+            UpgradedHit::Hub(h) => Some(h),
+            _ => None,
+        };
+        let hint = hint_for_hit(hovered_hit, ctx.hub_snap, lang::code() == "zh");
+        self.fill_rr(
+            RectF {
+                x: bar.x,
+                y: bar.y - 4.0,
+                w: bar.w,
+                h: 1.0,
+            },
+            0.5,
+            reading::RULE,
+            0.28 * master,
+        );
+        self.fill_circle(
+            bar.x + 5.0,
+            bar.y + bar.h * 0.5,
+            if hovered_hit.is_some() { 2.0 } else { 1.6 },
+            if hovered_hit.is_some() {
+                reading::ACCENT_SHIMMER
+            } else {
+                reading::TEXT_MUTED
+            },
+            if hovered_hit.is_some() { 0.88 } else { 0.55 } * master,
+        );
+        self.draw_text(
+            hint,
+            &self.fmt_tiny,
+            RectF {
+                x: bar.x + 14.0,
+                y: bar.y,
+                w: (bar.w - 16.0).max(1.0),
+                h: bar.h,
+            },
+            if hovered_hit.is_some() {
+                reading::TEXT_SECONDARY
+            } else {
+                reading::TEXT_MUTED
+            },
+            if hovered_hit.is_some() { 0.94 } else { 0.80 } * master,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
     }
 
     fn paint_hub(&self, cap: RectF, ctx: &RenderContext<'_>) {
@@ -2697,7 +2948,7 @@ impl D2dSurface {
             master,
         );
         self.draw_text(
-            self.hub_text.model.borrow_mut().get(&snap.model_name, snap.connected as usize, || snap.display_model()),
+            self.hub_text.model.borrow_mut().get(&snap.model_name, snap.connected as usize, || format!("{}  ›", snap.display_model())),
             &self.fmt_body_bold,
             RectF {
                 x: bc.x + 16.0,
@@ -2729,7 +2980,7 @@ impl D2dSurface {
         let seg_bg = RectF {
             x: cap.x + layout.reasoning_segs[0].1.x,
             y: cap.y + layout.reasoning_segs[0].1.y,
-            w: layout.reasoning_segs[0].1.w * 4.0,
+            w: layout.reasoning_segs[0].1.w * layout.reasoning_segs.len() as f64,
             h: layout.reasoning_segs[0].1.h,
         };
         self.paint_ascii_chip(
@@ -2769,7 +3020,7 @@ impl D2dSurface {
                 self.fill_rr(r, 10.0, ACCENT_NEBULA, CARD_HOVER_ALPHA * master);
             }
             let mut cache = self.hub_text.reasoning[lvl as usize].borrow_mut();
-            let lbl = cache.get("", selected as usize, || segment_label(&lvl.short_label(), selected));
+            let lbl = cache.get("", selected as usize, || lvl.short_label());
             self.draw_text(
                 &lbl,
                 if selected {
@@ -2952,7 +3203,7 @@ impl D2dSurface {
         let g_bg = RectF {
             x: cap.x + layout.guard_segs[0].1.x,
             y: cap.y + layout.guard_segs[0].1.y,
-            w: layout.guard_segs[0].1.w * 3.0,
+            w: layout.guard_segs[0].1.w * layout.guard_segs.len() as f64,
             h: layout.guard_segs[0].1.h,
         };
         self.paint_ascii_chip(
@@ -2988,11 +3239,7 @@ impl D2dSurface {
             }
             let mut cache = self.hub_text.guards[mode as usize].borrow_mut();
             let lbl = cache.get("", selected as usize, || {
-                let raw_lbl = match mode {
-                MouseGuard::Relaxed => lang::tr("Relaxed", &[]),
-                MouseGuard::ClickOnly => lang::tr("Click only", &[]),
-                MouseGuard::Strict => lang::tr("Strict", &[]),
-            };
+                let raw_lbl = mode.short_label();
                 segment_label(&raw_lbl, selected)
             });
             self.draw_text(
@@ -3228,6 +3475,8 @@ impl D2dSurface {
             0.98 * master,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         );
+
+        self.paint_ascii_hint_bar(cap, layout.hint_bar, ctx, master);
     }
 }
 
@@ -3256,13 +3505,14 @@ impl D2dSurface {
         };
         let cap = ctx.stage.capsule_local;
         let palette = palette_for_mode(ctx.mode);
+        let skin = ctx.hub_snap.skin;
 
         unsafe {
             self.rt.BindDC(dib.dc, &sub)?;
             self.rt.SetDpi(dpi, dpi);
         }
-        // Build or reuse cached static particle shell bitmap BEFORE BeginDraw.
-        self.ensure_shell_cache(cap, ctx.scale, online, palette);
+        // Build or reuse cached static shell bitmap BEFORE BeginDraw.
+        self.ensure_shell_cache(cap, ctx.scale, online, palette, skin);
 
         unsafe {
             self.rt.BeginDraw();
@@ -3277,20 +3527,35 @@ impl D2dSurface {
                 a: 0.0,
             }));
 
-            self.paint_shell(
-                cap,
-                ctx.scale,
-                online,
-                palette,
-                ctx.master_alpha,
-                ctx.phase,
-                ctx.reduced_motion,
-            );
+            match skin {
+                UiSkin::Ascii => {
+                    self.paint_shell(
+                        cap,
+                        ctx.scale,
+                        online,
+                        palette,
+                        ctx.master_alpha,
+                        ctx.phase,
+                        ctx.reduced_motion,
+                    );
+                }
+                UiSkin::LiquidGlass => {
+                    self.draw_cached_or_live_shell(cap, ctx.scale, online, palette, ctx.master_alpha, skin.code());
+                }
+            }
             self.rt.PushAxisAlignedClip(
                 &rect_f(cap.x, cap.y, cap.w, cap.h),
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
-            self.paint_mode(cap, ctx);
+            match skin {
+                UiSkin::Ascii => self.paint_mode(cap, ctx),
+                UiSkin::LiquidGlass => {
+                    if ctx.hub_snap.glass_ocean {
+                        self.paint_glass_ocean(cap, ctx);
+                    }
+                    self.paint_glass_mode(cap, ctx);
+                }
+            }
             self.rt.PopAxisAlignedClip();
             self.rt.EndDraw(None, None)?;
         }

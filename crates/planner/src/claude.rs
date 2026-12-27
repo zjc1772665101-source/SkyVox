@@ -7,15 +7,17 @@
 //! were made in. The desktop does not report where the pointer is, so cursor_position is switched off; hold_key runs
 //! as key_down, wait, key_up. The rest is every hosted planner's (hosted).
 
-use crate::brief::{click_of, closer, identity, shortcuts_said, int_of, number, open_app, open_app_tool, own_tools, point_at,
-                   stay_quiet_tool, wait_seconds, Failed, Machine, ALONGSIDE_TEXT, BATCH_TEXT, LOOK_FIRST, NOTHING_THERE,
-                   SPEECH_TEXT, WATCH_TEXT};
-use crate::hosted::{decided, Context, Format, ToolCall};
+use crate::brief::{click_of, closer, folded, identity, shortcuts_said, int_of, number, open_app, open_app_tool,
+                   own_tools, point_at, stay_quiet_tool, wait_seconds, Failed, ImageBudget, Machine, TextPlanRequest,
+                   ALONGSIDE_TEXT, BATCH_TEXT, COLLAPSED, LOOK_FIRST, NOTHING_THERE, SPEECH_TEXT,
+                   TEXT_FAST_PATH_SYSTEM, WATCH_TEXT};
+use crate::hosted::{decided, Context, Exchange, Format, Settings, ToolCall};
 use kalino_base::json::{self as pyjson, WIRE};
 use kalino_base::protocol::{Decision, Json, Observation, Step};
 use kalino_base::{keys, py};
 use kalino_models::api::Stop;
-use kalino_models::reply::{Asked, Client, Error, Reply, CUT_SHORT};
+use kalino_models::claude::claude_effort_resolution;
+use kalino_models::reply::{image_payload_bytes, Asked, Client, EffortResolution, Error, Reply, CUT_SHORT};
 use serde_json::{json, Value};
 
 pub fn tools_base() -> Vec<Value> {
@@ -46,6 +48,14 @@ pub fn thinking_for(model: &str, think: &str) -> Value {
         return on;
     }
     json!({"type": "disabled"})
+}
+
+/// Returns both Claude's wire thinking object and transparent `EffortResolution` so callers can observe whether
+/// disabling thinking was honored or downgraded to `between_tools`/`adaptive`.
+pub fn resolve_claude_thinking(model: &str, think: &str, effort: &str) -> (Value, EffortResolution) {
+    let thinking = thinking_for(model, think);
+    let resolution = claude_effort_resolution(model, &thinking, effort, Some(think));
+    (thinking, resolution)
 }
 
 /// The system prompt; the API puts its own computer-use instructions ahead of it. The model is told it is Kalino (based
@@ -180,6 +190,45 @@ fn result(call: &ToolCall, content: Value, error: bool) -> Value {
     Value::Object(r)
 }
 
+/// Collapses historical image blocks inside Claude user messages and nested `tool_result` contents without
+/// disturbing `tool_use_id` pairing or assistant thinking/signature blocks.
+fn collapse_claude_value(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            if m.get("type").and_then(Value::as_str) == Some("image") {
+                return text(COLLAPSED);
+            }
+            if m.get("role").and_then(Value::as_str) == Some("assistant") {
+                return v.clone();
+            }
+            let mut out = m.clone();
+            if let Some(content) = m.get("content") {
+                out.insert("content".into(), collapse_claude_value(content));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(collapse_claude_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn claude_exchange_images(t: &Exchange) -> (usize, usize) {
+    if t.collapsed {
+        return (0, 0);
+    }
+    let (ub, uc) = image_payload_bytes(&Value::Array(t.user.clone()));
+    let (bb, bc) = image_payload_bytes(&Value::Array(t.between.clone()));
+    (ub + bb, uc + bc)
+}
+
+fn collapse_claude_exchange(t: &mut Exchange) {
+    if !t.collapsed {
+        t.user = t.user.iter().map(collapse_claude_value).collect();
+        t.between = t.between.iter().map(collapse_claude_value).collect();
+        t.collapsed = true;
+    }
+}
+
 /// Anthropic's Messages API.
 pub struct Claude;
 
@@ -201,6 +250,7 @@ impl Format for Claude {
         a.insert("tools".into(), Value::Array(tools));
         a.insert("thinking".into(), thinking_for(c.model, &c.s.think));
         a.insert("effort".into(), json!(c.s.effort));
+        a.insert("requested_think".into(), json!(c.s.think));
         a
     }
 
@@ -288,7 +338,60 @@ impl Format for Claude {
         a.insert("tools".into(), json!([]));
         a.insert("thinking".into(), thinking_for(c.model, "off"));
         a.insert("effort".into(), json!("low"));
+        a.insert("requested_think".into(), json!("off"));
         a.insert("max_tokens".into(), json!(1024));
         client.send(&a, None, None)
+    }
+
+    fn text_request(&self, c: &Context, req: &TextPlanRequest) -> Option<Asked> {
+        let sys = if req.system.trim().is_empty() { TEXT_FAST_PATH_SYSTEM } else { req.system.trim() };
+        let think_mode = if req.effort.is_empty() || matches!(req.effort.as_str(), "off" | "none") {
+            "off"
+        } else {
+            "on"
+        };
+        let effort = if think_mode == "off" { "low" } else { req.effort.as_str() };
+        let mut a = Asked::new();
+        a.insert("system".into(), json!(sys));
+        a.insert("messages".into(), json!([user(json!(req.user_text()))]));
+        a.insert("tools".into(), json!([]));
+        a.insert("thinking".into(), thinking_for(c.model, think_mode));
+        a.insert("effort".into(), json!(effort));
+        a.insert("requested_think".into(), json!(think_mode));
+        a.insert("max_tokens".into(), json!(if req.max_tokens > 0 { req.max_tokens } else { 1024 }));
+        Some(a)
+    }
+
+    fn collapse(&self, s: &Settings, turns: &mut [Exchange]) {
+        self.collapse_budget(s, turns, &ImageBudget::legacy());
+    }
+
+    fn collapse_budget(&self, s: &Settings, turns: &mut [Exchange], budget: &ImageBudget) {
+        if turns.is_empty() {
+            return;
+        }
+        let gone = turns.iter().filter(|t| t.collapsed).count();
+        let mut counts: Vec<usize> = turns.iter().map(|t| claude_exchange_images(t).1.max(1)).collect();
+        counts.push(1);
+        let keep = if budget.max_images > 0 { s.image_max.min(budget.max_images) } else { s.image_max }.max(1);
+        let fold = s.fold.min((keep / 2).max(1)).max(1);
+        let upto = folded(&counts, gone, keep, fold, budget.max_images);
+        let end = upto.min(turns.len());
+        for t in turns[gone.min(end)..end].iter_mut() {
+            collapse_claude_exchange(t);
+        }
+        if budget.max_history_image_bytes > 0 {
+            let mut total_hist_bytes: usize = turns.iter().map(|t| claude_exchange_images(t).0).sum();
+            for t in turns.iter_mut() {
+                if total_hist_bytes <= budget.max_history_image_bytes {
+                    break;
+                }
+                if !t.collapsed {
+                    let (bytes, _) = claude_exchange_images(t);
+                    collapse_claude_exchange(t);
+                    total_hist_bytes = total_hist_bytes.saturating_sub(bytes);
+                }
+            }
+        }
     }
 }

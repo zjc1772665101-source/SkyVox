@@ -1,13 +1,21 @@
-//! The primary screen: its size in pixels and in logical units, a grab of it (GDI's BitBlt, layered windows
-//! included, the agent's own overlay left out by its display affinity), and the picture the host gets: one pixel a
-//! logical unit, the pointer drawn in where it is.
+//! Screen geometry, multi-monitor mixed-DPI coordinate mapping, GDI capture, pre-encode
+//! pixel-level privacy redaction, and native-pixel close-up cropping.
+//!
+//! Default `grab()` captures the primary monitor for backwards compatibility while supporting
+//! multi-monitor virtual desktop bounds (including negative secondary-monitor origins and
+//! mixed 100%/125%/150%/200% DPI scaling) via `kalino_agent_core::geometry::VirtualDesktop`.
+//! Every captured frame runs through `kalino_agent_core::privacy::redact_frame` before encoding.
 
+use super::apps;
 use crate::frame::{shrink, Frame, Region};
+use crate::geometry::{CloseupCrop, MonitorRect, VirtualDesktop};
+use crate::privacy::{redact_frame_counted, PrivacyPolicy, RectPx as PrivacyRectPx};
 use crate::wire::{unable, Error};
 use std::collections::HashMap;
-use std::sync::Mutex;
-use windows::core::w;
-use windows::Win32::Foundation::{POINT, RECT};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use windows::core::{w, BOOL};
+use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -15,6 +23,22 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// The primary screen's size in pixels.
 pub fn pixels() -> (i32, i32) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
+/// The virtual desktop bounding box `(origin_x, origin_y, width, height)` in physical pixels.
+/// Handles secondary monitors placed to the left or above the primary monitor (negative origins).
+pub fn virtual_bounds_px() -> (i32, i32, i32, i32) {
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if w > 0 && h > 0 {
+            return (x, y, w, h);
+        }
+    }
+    let (w, h) = pixels();
+    (0, 0, w, h)
 }
 
 /// How many pixels make one logical unit on the primary screen (1.25 at 120 dpi).
@@ -33,6 +57,80 @@ pub fn monitor_scale(m: HMONITOR) -> f64 {
         }
         x as f64 / 96.0
     }
+}
+
+/// Enumerate all online monitors with physical pixel bounds, primary flag, and per-monitor DPI scale.
+pub fn enumerate_monitors() -> Vec<MonitorRect> {
+    unsafe extern "system" fn each(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let out = unsafe { &mut *(data.0 as *mut Vec<MonitorRect>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut MONITORINFO) }.as_bool() {
+            let r = info.monitorInfo.rcMonitor;
+            let w = (r.right - r.left).max(0) as u32;
+            let h = (r.bottom - r.top).max(0) as u32;
+            if w > 0 && h > 0 {
+                let end = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                let name = String::from_utf16_lossy(&info.szDevice[..end]);
+                let id = if name.is_empty() {
+                    format!("MONITOR_{}", out.len() + 1)
+                } else {
+                    name
+                };
+                let primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                let s = monitor_scale(hmon);
+                out.push(MonitorRect::new(id, r.left, r.top, w, h, s, primary));
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut monitors = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut monitors as *mut _ as isize));
+    }
+    if monitors.is_empty() {
+        let (w, h) = pixels();
+        if w > 0 && h > 0 {
+            monitors.push(MonitorRect::new("PRIMARY", 0, 0, w as u32, h as u32, scale(), true));
+        }
+    }
+    monitors
+}
+
+/// Build the live multi-monitor mixed-DPI [`VirtualDesktop`] coordinate model.
+pub fn virtual_desktop() -> VirtualDesktop {
+    VirtualDesktop::new(enumerate_monitors())
+}
+
+/// Map a unified logical coordinate `(lx, ly)` to physical virtual desktop pixels.
+/// Accurately handles negative coordinates on secondary monitors left/above primary and mixed DPI.
+pub fn logical_to_physical(lx: f64, ly: f64) -> (i32, i32) {
+    let vd = virtual_desktop();
+    if let Some((px, py)) = vd.logical_to_physical(lx, ly) {
+        return (px.floor() as i32, py.floor() as i32);
+    }
+    let s = scale();
+    ((lx * s).floor() as i32, (ly * s).floor() as i32)
+}
+
+/// Map a physical virtual desktop pixel `(px, py)` back to unified logical coordinates.
+pub fn physical_to_logical(px: i32, py: i32) -> (f64, f64) {
+    let vd = virtual_desktop();
+    if let Some((lx, ly)) = vd.physical_to_logical(px as f64, py as f64) {
+        return (lx, ly);
+    }
+    let s = scale();
+    (px as f64 / s, py as f64 / s)
 }
 
 /// The primary screen's size in logical units, the space actions are in.
@@ -56,6 +154,93 @@ pub fn taskbar() -> Option<Region> {
     }
 }
 
+fn process_name(pid: u32) -> String {
+    let full = apps::process_path(pid);
+    Path::new(&full).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or(full)
+}
+
+/// Enumerate visible, non-minimized, non-cloaked top-level windows (excluding SkyVox's own overlays)
+/// matching [`PrivacyPolicy::should_redact_window`], returning their physical desktop rectangles.
+pub fn collect_sensitive_window_rects(policy: &PrivacyPolicy) -> Vec<PrivacyRectPx> {
+    if !policy.blackout_enabled {
+        return Vec::new();
+    }
+    let self_pid = std::process::id();
+    let mut rects = Vec::new();
+    for h in apps::top_level() {
+        let mut pid = 0u32;
+        unsafe {
+            if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                continue;
+            }
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+        }
+        if apps::cloaked(h) {
+            continue;
+        }
+        let cls = apps::class(h);
+        if matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            continue;
+        }
+        let proc_name = process_name(pid);
+        let title = apps::text(h);
+        if !policy.should_redact_window(&proc_name, &title) {
+            continue;
+        }
+        let r = apps::bounds(h);
+        if r.right > r.left && r.bottom > r.top {
+            rects.push(PrivacyRectPx::from_xyxy(r.left, r.top, r.right, r.bottom));
+        }
+    }
+    rects
+}
+
+/// Translate physical desktop rectangles into `frame`-local coordinates (relative to `frame_origin`)
+/// and paint charcoal-black privacy masks in place before JPEG/PNG encoding.
+pub fn apply_privacy_redaction(
+    frame: &mut Frame,
+    frame_origin: (i32, i32),
+    policy: &PrivacyPolicy,
+    sensitive_windows: &[PrivacyRectPx],
+    password_rects: &[PrivacyRectPx],
+) -> usize {
+    if !policy.blackout_enabled {
+        return 0;
+    }
+    let extra_pw = if policy.should_redact_passwords() {
+        password_rects.len()
+    } else {
+        0
+    };
+    if sensitive_windows.is_empty() && extra_pw == 0 {
+        return 0;
+    }
+    let mut local = Vec::with_capacity(sensitive_windows.len() + extra_pw);
+    let shift = |r: &PrivacyRectPx| {
+        PrivacyRectPx::new(
+            r.x.saturating_sub(frame_origin.0),
+            r.y.saturating_sub(frame_origin.1),
+            r.width,
+            r.height,
+        )
+    };
+    for r in sensitive_windows {
+        local.push(shift(r));
+    }
+    if policy.should_redact_passwords() {
+        for r in password_rects {
+            local.push(shift(r));
+        }
+    }
+    redact_frame_counted(frame, &local)
+}
+
 /// A bitmap in memory GDI draws into, its pixels readable as they are.
 pub struct Dib {
     pub dc: HDC,
@@ -76,8 +261,15 @@ impl Dib {
                 return unable("no memory device context");
             }
             let mut info = BITMAPINFO::default();
-            info.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w,
-                biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() };
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
             let mut bits = std::ptr::null_mut();
             let bitmap = match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
                 Ok(b) => b,
@@ -107,18 +299,32 @@ impl Drop for Dib {
 }
 
 pub struct Screen {
-    dib: Mutex<Option<Dib>>,     // as it was last grabbed
-    cursors: Mutex<HashMap<isize, ((i32, i32), (i32, i32))>>,   // a pointer's hot spot and size, by its handle
+    dib: Mutex<Option<Dib>>,
+    cursors: Mutex<HashMap<isize, ((i32, i32), (i32, i32))>>,
+    policy: Arc<Mutex<PrivacyPolicy>>,
 }
 
 impl Screen {
     pub fn new() -> Screen {
-        Screen { dib: Mutex::new(None), cursors: Mutex::new(HashMap::new()) }
+        Screen {
+            dib: Mutex::new(None),
+            cursors: Mutex::new(HashMap::new()),
+            policy: Arc::new(Mutex::new(PrivacyPolicy::default())),
+        }
     }
 
-    /// The screen now, without the pointer, in pixels.
-    pub fn grab(&self) -> Result<Frame, Error> {
-        let (w, h) = pixels();
+    pub fn set_privacy_policy(&self, policy: PrivacyPolicy) {
+        *self.policy.lock().unwrap() = policy;
+    }
+
+    pub fn privacy_policy(&self) -> PrivacyPolicy {
+        self.policy.lock().unwrap().clone()
+    }
+
+    fn bitblt_rect(&self, origin_x: i32, origin_y: i32, w: i32, h: i32) -> Result<Frame, Error> {
+        if w <= 0 || h <= 0 {
+            return unable("invalid capture dimensions");
+        }
         let mut slot = self.dib.lock().unwrap();
         if slot.as_ref().map_or(true, |d| d.w != w || d.h != h) {
             *slot = None;
@@ -127,7 +333,17 @@ impl Screen {
         let d = slot.as_ref().unwrap();
         unsafe {
             let screen = GetDC(None);
-            let done = BitBlt(d.dc, 0, 0, w, h, Some(screen), 0, 0, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
+            let done = BitBlt(
+                d.dc,
+                0,
+                0,
+                w,
+                h,
+                Some(screen),
+                origin_x,
+                origin_y,
+                ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
+            );
             ReleaseDC(None, screen);
             let _ = GdiFlush();
             if let Err(e) = done {
@@ -135,6 +351,60 @@ impl Screen {
             }
         }
         Frame::new(w as usize, h as usize, d.pixels().to_vec()).map_err(Error::Unable)
+    }
+
+    /// Primary screen grab with pre-encode pixel-level privacy redaction (sensitive windows + passwords).
+    pub fn grab_with_redaction(&self, password_rects: &[PrivacyRectPx]) -> Result<Frame, Error> {
+        let policy = self.privacy_policy();
+        let (w, h) = pixels();
+        let mut frame = self.bitblt_rect(0, 0, w, h)?;
+        let win_rects = collect_sensitive_window_rects(&policy);
+        apply_privacy_redaction(&mut frame, (0, 0), &policy, &win_rects, password_rects);
+        Ok(frame)
+    }
+
+    /// Full multi-monitor virtual desktop grab (including negative secondary-monitor origins)
+    /// with pre-encode pixel-level privacy redaction.
+    pub fn grab_virtual_with_redaction(
+        &self,
+        password_rects: &[PrivacyRectPx],
+    ) -> Result<(Frame, VirtualDesktop), Error> {
+        let policy = self.privacy_policy();
+        let vd = virtual_desktop();
+        let (ox, oy, w, h) = match vd.physical_bounds() {
+            Some(b) if b.width > 0 && b.height > 0 => (b.origin_x, b.origin_y, b.width as i32, b.height as i32),
+            _ => virtual_bounds_px(),
+        };
+        let mut frame = self.bitblt_rect(ox, oy, w, h)?;
+        let win_rects = collect_sensitive_window_rects(&policy);
+        apply_privacy_redaction(&mut frame, (ox, oy), &policy, &win_rects, password_rects);
+        Ok((frame, vd))
+    }
+
+    /// Primary screen now, without the pointer, in pixels (pre-redacted).
+    pub fn grab(&self) -> Result<Frame, Error> {
+        self.grab_with_redaction(&[])
+    }
+
+    /// Lossless native-pixel close-up crop for logical region `(lx, ly, lw, lh)` directly from the
+    /// full-resolution pre-redacted frame (auto-switching to virtual desktop capture for secondary monitors).
+    pub fn closeup(
+        &self,
+        lx: f64,
+        ly: f64,
+        lw: f64,
+        lh: f64,
+        password_rects: &[PrivacyRectPx],
+    ) -> Result<CloseupCrop, Error> {
+        let (pw, ph) = logical();
+        let on_primary = lx >= 0.0 && ly >= 0.0 && (lx + lw) <= pw && (ly + lh) <= ph;
+        if on_primary {
+            let frame = self.grab_with_redaction(password_rects)?;
+            CloseupCrop::from_single_screen_logical(&frame, lx, ly, lw, lh, scale()).map_err(Error::Unable)
+        } else {
+            let (frame, vd) = self.grab_virtual_with_redaction(password_rects)?;
+            CloseupCrop::from_logical(&frame, &vd, lx, ly, lw, lh).map_err(Error::Unable)
+        }
     }
 
     /// The screen as it was last grabbed; black when it has not been at its size now; an error when the screen has no

@@ -163,6 +163,10 @@ pub trait Desktop: Send + Sync {
         Ok(())
     }
 
+    /// Ordered feedback independent of the primary overlay and conversation.
+    fn feedback(&self, _payload: Value) {}
+    fn background_window(&self, _name: &str) -> Option<Value> { None }
+
     /// A line in the conversation panel on the screen.
     fn chat(&self, _who: &str, _text: &str, _key: &str, _detail: &str, _tone: &str) {}
 

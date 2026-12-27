@@ -52,11 +52,13 @@ use std::time::Duration;
 pub const VERSION: &str = "0.1";
 /// The routes every desktop serves, listed in /health: the core asks only the routes listed there (one it needs and
 /// finds missing, it does without).
-pub const ROUTES: [&str; 15] = ["POST /run", "GET /observe", "GET /watch", "GET /settled", "GET /focus", "GET /user",
+pub const ROUTES: [&str; 16] = ["POST /run", "GET /observe", "GET /watch", "GET /settled", "GET /focus", "GET /user", "POST /background-window",
                                 "GET /esc", "GET /health", "GET /mic", "GET /state", "GET /listen", "POST /listen",
                                 "GET /inbox", "POST /signin", "POST /show"];
 /// Those a desktop that reads its controls (Desktop::reads_controls) serves besides.
 pub const CONTROL_ROUTES: [&str; 2] = ["GET /element", "GET /near"];
+/// Optional route listed when a desktop implements lossless close-up crops (Desktop::supports_closeup).
+pub const CLOSEUP_ROUTES: [&str; 1] = ["GET /closeup"];
 pub const SQUARES: &str = "application/x-kalino-squares";
 pub const PICTURES: &str = "application/x-kalino-pictures";
 
@@ -143,6 +145,14 @@ fn not_found() -> Response {
     Response::Json(json!({"ok": false, "error": "not found"}), 404)
 }
 
+fn not_implemented(why: &str) -> Response {
+    Response::Json(json!({"ok": false, "error": why}), 501)
+}
+
+fn last_scroll_step(action: Option<&Action>) -> Option<Action> {
+    action?.steps().into_iter().filter(|s| s.kind == "scroll").last()
+}
+
 impl Agent {
     pub fn new(desktop: Arc<dyn Desktop>) -> Arc<Agent> {
         let start = (wire::epoch() * 1e6) as i64 ^ (std::process::id() as i64) << 20;
@@ -214,7 +224,8 @@ impl Agent {
     /// The routes served here, as "METHOD /path".
     fn routes(&self) -> Vec<&'static str> {
         let controls: &[&str] = if self.desktop.reads_controls() { &CONTROL_ROUTES } else { &[] };
-        ROUTES.iter().chain(controls).copied().collect()
+        let closeup: &[&str] = if self.desktop.supports_closeup() { &CLOSEUP_ROUTES } else { &[] };
+        ROUTES.iter().chain(controls).chain(closeup).copied().collect()
     }
 
     fn route(self: &Arc<Self>, req: Request) -> Result<Response, Error> {
@@ -247,7 +258,47 @@ impl Agent {
                     None => not_found(),
                 }
             }
+            ("GET", "/closeup") => {
+                if !self.desktop.supports_closeup() {
+                    return Ok(not_implemented("closeup is not supported on this desktop"));
+                }
+                let coord = |k: &str| {
+                    req.q(k)
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|n| n.is_finite())
+                        .ok_or_else(|| Error::Bad(format!("expected finite number {k}")))
+                };
+                let (x, y, w, h) = (coord("x")?, coord("y")?, coord("w")?, coord("h")?);
+                if w <= 0.0 || h <= 0.0 {
+                    return bad("expected positive w and h");
+                }
+                let _work = self.work.lock().unwrap();
+                let transient = self.desktop.no_shots();
+                match self.desktop.closeup(x, y, w, h)? {
+                    Some(crop) => {
+                        let fmt = if req.q("format") == Some("jpeg") { Format::Jpeg } else { Format::Png };
+                        let image = self.desktop.encode(&crop.frame, fmt)?;
+                        let mut out = obj(json!({
+                            "ok": true,
+                            "image": base64(&image),
+                            "format": format_of(&image),
+                        }));
+                        if let Value::Object(meta) = crop.metadata_json() {
+                            out.extend(meta);
+                        }
+                        if transient || self.desktop.no_shots() { out.insert("no_shots".into(),json!(true)); }
+                        Response::ok(Value::Object(out))
+                    }
+                    None => not_implemented("closeup is not supported on this desktop"),
+                }
+            }
             ("GET", "/watch") => self.watch(&req)?,
+            ("POST", "/background-window") => {
+                let input = wire::decode(&req.body)?;
+                let name = input.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                if name.is_empty() || name.len() > 256 { return bad("missing or invalid window name"); }
+                Response::ok(json!({"target": self.desktop.background_window(name)}))
+            }
             ("GET", "/settled") => Response::ok(Value::Object(self.rested())),
             ("GET", "/focus") => {
                 let (window, app) = {
@@ -315,6 +366,7 @@ impl Agent {
             ("POST", "/show") => {
                 let what = wire::decode(&req.body)?;
                 if let Some(voice) = what.get("voice") {
+                    if wire::flag(Some(voice)) { self.desktop.speech_started(); }
                     self.loudness.heed(wire::flag(Some(voice)));
                 } else {
                     self.remember(&what);
@@ -377,6 +429,7 @@ impl Agent {
     fn reading(&self, work: &mut Work, shot: Option<(Arc<Frame>, usize)>, ask: PictureAsk, elements: bool)
         -> Result<Answer, Error> {
         let t0 = monotonic();
+        let transient = self.desktop.no_shots();
         let (frame, shows) = match shot {
             Some(s) => s,
             None => {
@@ -409,6 +462,9 @@ impl Agent {
         }
         if elements {
             out.insert("elements".into(), Value::Array(self.desktop.elements()));
+        }
+        if transient || self.desktop.no_shots() {
+            out.insert("no_shots".into(), Value::Bool(true));
         }
         out.insert("ms".into(), json!(millis(monotonic() - t0)));
         Ok((out, strip))
@@ -577,6 +633,11 @@ impl Agent {
         if let Some(went) = action.as_ref().and_then(Action::cut_short) {
             out.insert(SCROLLED.into(), json!(went));
         }
+        if let Some(scroll_step) = last_scroll_step(action.as_ref()) {
+            if let Some(info) = self.desktop.scroll_info(&scroll_step) {
+                out.insert("scroll".into(), info.to_json());
+            }
+        }
         if let Some((frame, count)) = before {
             let mut r = Rest::new(frame, count, busy, self.eyes.clone());
             let waited = if watch > 0.0 {
@@ -595,6 +656,7 @@ impl Agent {
     /// rest::LOOK_REST, or not changed for rest::LOOK_NO_CHANGE. A thread goes on watching until the screen comes
     /// to rest, and /settled says whether it moved on from the look. Called holding `work`.
     fn act_and_look(self: &Arc<Self>, work: &mut Work, action: Option<&Action>, ask: PictureAsk, generation: u64) -> Result<Answer, Error> {
+        let transient = self.desktop.no_shots();
         let t0 = monotonic();
         let busy = self.busy()?;
         let count = self.redraw_count();
@@ -608,7 +670,8 @@ impl Agent {
         let waited = r.until(rest::LOOK_REST, rest::LOOK_NO_CHANGE, rest::LONGEST)?;
         let look = r.latest.clone();                          // small changes too: a ticked box, a digit typed
         let (grabs, was_changed) = (r.grabs, r.changed);
-        let (reading, strip) = self.reading(work, Some((look.clone(), r.seen)), ask, false)?;
+        let (mut reading, strip) = self.reading(work, Some((look.clone(), r.seen)), ask, false)?;
+        if transient { reading.insert("no_shots".into(),json!(true)); }
         let resting = Arc::new(Resting { answer: Mutex::new(None), cond: Condvar::new() });
         self.state.lock().unwrap().resting = Some(resting.clone());
         std::thread::spawn(move || {
@@ -623,6 +686,11 @@ impl Agent {
                                  "phases": {"before": millis(t1 - t0), "act": millis(t2 - t1)}}));
         if let Some(went) = action.and_then(Action::cut_short) {
             out.insert(SCROLLED.into(), json!(went));
+        }
+        if let Some(scroll_step) = last_scroll_step(action) {
+            if let Some(info) = self.desktop.scroll_info(&scroll_step) {
+                out.insert("scroll".into(), info.to_json());
+            }
         }
         Ok((out, strip))
     }
@@ -645,5 +713,164 @@ fn answer((d, strip): Answer) -> Response {
             Response::Bytes(SQUARES, body)
         }
         None => Response::ok(Value::Object(d)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::ScrollInfo;
+    use crate::fake::FakeDesktop;
+    use crate::geometry::CloseupCrop;
+    use std::collections::HashMap;
+
+    fn req(method: &str, path: &str, query: &[(&str, &str)], body: &[u8]) -> Request {
+        let mut q = HashMap::new();
+        for (k, v) in query {
+            q.insert((*k).to_string(), (*v).to_string());
+        }
+        Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: q,
+            headers: HashMap::new(),
+            body: body.to_vec(),
+        }
+    }
+
+    fn into_json(res: Response) -> (u16, Value) {
+        match res {
+            Response::Json(v, code) => (code, v),
+            _ => panic!("expected JSON response"),
+        }
+    }
+
+    struct ExtendedDesktop {
+        inner: FakeDesktop,
+        scroll: ScrollInfo,
+    }
+
+    impl Desktop for ExtendedDesktop {
+        fn no_shots(&self) -> bool { true }
+        fn redraws(&self) -> Option<Arc<crate::rest::Redraws>> { self.inner.redraws() }
+        fn grab(&self) -> Result<Frame, Error> { self.inner.grab() }
+        fn perform(&self, action: &Action) -> Result<(), Error> { self.inner.perform(action) }
+        fn composed(&self, frame: &Frame, width: usize) -> Result<Frame, Error> { self.inner.composed(frame, width) }
+        fn encode(&self, picture: &Frame, format: Format) -> Result<Vec<u8>, Error> { self.inner.encode(picture, format) }
+        fn windows(&self) -> Vec<Value> { self.inner.windows() }
+        fn focus(&self) -> (String, String) { self.inner.focus() }
+        fn elements(&self) -> Vec<Value> { self.inner.elements() }
+        fn screen(&self) -> (f64, f64, f64) { self.inner.screen() }
+        fn health(&self) -> Json { self.inner.health() }
+        fn show(&self, what: &Json) { self.inner.show(what) }
+        fn open(&self, url: &str) -> bool { self.inner.open(url) }
+        fn has_microphone(&self) -> bool { self.inner.has_microphone() }
+        fn microphone(&self, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Error> { self.inner.microphone(take) }
+
+        fn scroll_info(&self, _action: &Action) -> Option<ScrollInfo> {
+            Some(self.scroll)
+        }
+
+        fn supports_closeup(&self) -> bool {
+            true
+        }
+
+        fn closeup(&self, x: f64, y: f64, w: f64, h: f64) -> Result<Option<CloseupCrop>, Error> {
+            let frame = self.inner.grab()?;
+            let (_, _, scale) = self.inner.screen();
+            CloseupCrop::from_single_screen_logical(&frame, x, y, w, h, scale)
+                .map(Some)
+                .map_err(Error::Unable)
+        }
+    }
+
+    #[test]
+    fn default_desktop_keeps_routes_compatible_and_returns_501_for_closeup() {
+        let agent = Agent::new(Arc::new(FakeDesktop::new()));
+
+        let (code, health) = into_json(agent.handle(req("GET", "/health", &[], b"")));
+        assert_eq!(code, 200);
+        let routes: Vec<&str> = health["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(routes.len(), ROUTES.len());
+        assert!(!routes.contains(&"GET /closeup"));
+
+        let (code, body) = into_json(agent.handle(req(
+            "GET",
+            "/closeup",
+            &[("x", "10"), ("y", "10"), ("w", "50"), ("h", "40")],
+            b"",
+        )));
+        assert_eq!(code, 501);
+        assert_eq!(body["ok"], json!(false));
+
+        let scroll_req = br#"{"action":{"kind":"scroll","args":{"amount":3}}}"#;
+        let (code, run_body) = into_json(agent.handle(req("POST", "/run", &[], scroll_req)));
+        assert_eq!(code, 200);
+        assert_eq!(run_body["ok"], json!(true));
+        assert!(run_body.get("scroll").is_none());
+    }
+
+    #[test]
+    fn extended_desktop_exposes_closeup_and_scroll_info() {
+        let desktop = ExtendedDesktop {
+            inner: FakeDesktop::new(),
+            scroll: ScrollInfo {
+                scrollable: true,
+                before: 0.1,
+                after: 0.45,
+                at_top: false,
+                at_bottom: false,
+            },
+        };
+        let agent = Agent::new(Arc::new(desktop));
+
+        let (code, health) = into_json(agent.handle(req("GET", "/health", &[], b"")));
+        assert_eq!(code, 200);
+        let routes: Vec<&str> = health["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(routes.contains(&"GET /closeup"));
+        let (code, frame) = into_json(agent.handle(req("GET", "/observe", &[], b"")));
+        assert_eq!(code, 200);
+        assert_eq!(frame["no_shots"],true);
+        assert!(frame["image"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let (code, crop_body) = into_json(agent.handle(req(
+            "GET",
+            "/closeup",
+            &[("x", "10"), ("y", "20"), ("w", "64"), ("h", "48")],
+            b"",
+        )));
+        assert_eq!(code, 200);
+        assert_eq!(crop_body["ok"], json!(true));
+        assert_eq!(crop_body["width"], json!(64));
+        assert_eq!(crop_body["height"], json!(48));
+        assert!(!crop_body["image"].as_str().unwrap().is_empty());
+
+        let (bad_code, _) = into_json(agent.handle(req(
+            "GET",
+            "/closeup",
+            &[("x", "10"), ("y", "20"), ("w", "0"), ("h", "48")],
+            b"",
+        )));
+        assert_eq!(bad_code, 400);
+
+        let scroll_req = br#"{"action":{"kind":"scroll","args":{"amount":5}}}"#;
+        let (code, run_body) = into_json(agent.handle(req("POST", "/run", &[], scroll_req)));
+        assert_eq!(code, 200);
+        let info = ScrollInfo::from_json(&run_body["scroll"]).expect("scroll info present");
+        assert!(info.scrollable);
+        assert!((info.before - 0.1).abs() < 1e-9);
+        assert!((info.after - 0.45).abs() < 1e-9);
+        assert!(!info.at_top);
+        assert!(!info.at_bottom);
     }
 }

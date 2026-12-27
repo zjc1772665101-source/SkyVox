@@ -19,7 +19,8 @@ use kalino_base::py::truthy;
 use serde_json::{json, Map, Value};
 
 use crate::api::{self, Header, Stop};
-use crate::reply::{as_account, Asked, Client, Error, Grew, Piece, Reply};
+use crate::reply::{as_account, measure_conversation_images, ms_from_secs, opt_ms_from_secs, resolve_effort, Asked,
+                   Client, EffortResolution, Error, Grew, Piece, Reply, RequestMetrics};
 use crate::spend::{counted, Ledger};
 use crate::values::{count, or};
 
@@ -182,17 +183,26 @@ impl ClaudeClient {
     /// approved sum is spent. A request given up is read to its end all the same, for what it cost. `grew`: see
     /// reply::Client.
     pub fn ask(&self, a: &Ask, grew: Option<Grew>) -> Result<Reply, Error> {
+        self.ask_with_requested(a, None, grew)
+    }
+
+    fn ask_with_requested(&self, a: &Ask, requested_think: Option<&str>, grew: Option<Grew>) -> Result<Reply, Error> {
         let mut body = Map::new();
         for (k, v) in [("model", json!(self.model)), ("max_tokens", json!(a.max_tokens)), ("system", a.system.clone()),
-                       ("messages", json!(a.messages)), ("tools", json!(a.tools)), ("thinking", a.thinking.clone()),
+                       ("messages", json!(a.messages)), ("thinking", a.thinking.clone()),
                        ("output_config", json!({"effort": a.effort})), ("cache_control", json!({"type": "ephemeral"})),
                        ("stream", json!(true))] {
             body.insert(k.into(), v);
+        }
+        if !a.tools.is_empty() {
+            body.insert("tools".into(), json!(a.tools));
         }
         let compaction = a.compaction.filter(|c| truthy(c));
         if let Some(c) = compaction {
             body.insert("compaction".into(), c.clone());
         }
+        let effort_resolution = claude_effort_resolution(&self.model, a.thinking, a.effort, requested_think);
+        let (image_bytes, history_image_bytes, image_count) = measure_conversation_images(a.messages);
         let mut headers: Vec<Header> = vec![("anthropic-version".into(), VERSION.into())];
         if !self.key.is_empty() {
             headers.push(("x-api-key".into(), self.key.clone()));
@@ -202,6 +212,7 @@ impl ClaudeClient {
         }
         let url = format!("{}/v1/messages", self.base());
         let body = Value::Object(body);
+        let request_bytes = serde_json::to_vec(&body).map_or(0, |b| b.len());
         let paid = counted(Some(&self.ledger), &self.model, |call| -> Result<_, Error> {
             let t0 = Instant::now();
             let mut stream = api::Stream::open(&url, &body, &headers, self.timeout, 2)?;
@@ -215,6 +226,18 @@ impl ClaudeClient {
         });
         let ((msg, content, first, rid, took), cost) = paid.map_err(as_account)?;
         let (fresh, out, written, read) = tokens(&or(&msg, "usage").cloned().unwrap_or(json!({})));
+        let mut metrics = RequestMetrics {
+            request_bytes,
+            image_bytes,
+            history_image_bytes,
+            image_count,
+            ttft_ms: opt_ms_from_secs(first),
+            first_action_ms: None,
+            total_ms: ms_from_secs(took),
+            attempts: 1,
+            ..RequestMetrics::default()
+        };
+        metrics.apply_effort(&effort_resolution);
         Ok(Reply {
             content,
             stop: or(&msg, "stop_reason").and_then(Value::as_str).unwrap_or("").into(),
@@ -228,6 +251,8 @@ impl ClaudeClient {
             request_id: rid,
             model: or(&msg, "model").and_then(Value::as_str).unwrap_or("").into(),
             before: None,
+            effort: Some(effort_resolution),
+            metrics: Some(metrics),
         })
     }
 
@@ -241,6 +266,37 @@ impl ClaudeClient {
         let head = if made { vec![json!({"role": "assistant", "content": r.content})] } else { vec![] };
         Ok((r, head))
     }
+}
+
+/// Builds transparent effort resolution for a Claude Messages request from its thinking block, effort, and optional
+/// requested_think intent (e.g. "off" downgraded to "between_tools" or "adaptive" on models that refuse disabled).
+pub fn claude_effort_resolution(model: &str, thinking: &Value, effort: &str, requested_think: Option<&str>)
+                                -> EffortResolution {
+    let think_type = thinking.get("type").and_then(Value::as_str).unwrap_or("");
+    if requested_think.is_some_and(|t| matches!(t, "off" | "none" | "minimal")) {
+        let base = resolve_effort("claude", model, "off", false);
+        if think_type == "disabled" {
+            return EffortResolution::exact("off", "disabled");
+        }
+        if !think_type.is_empty() && think_type != "disabled" {
+            let reason = if !base.reason.is_empty() {
+                base.reason
+            } else if think_type == "between_tools" {
+                "claude_between_tools_fallback".into()
+            } else {
+                "claude_thinking_not_disabled".into()
+            };
+            return EffortResolution::downgraded("off", think_type, &reason);
+        }
+        return base;
+    }
+    if think_type == "disabled" {
+        return EffortResolution::exact("off", "disabled");
+    }
+    if !effort.is_empty() {
+        return EffortResolution::exact(effort, effort);
+    }
+    EffortResolution::exact(think_type, think_type)
 }
 
 /// Claude's arguments by name, as a planner gives them.
@@ -273,7 +329,8 @@ impl Client for ClaudeClient {
     /// `stop` changes nothing: a request given up is read to its end all the same, for what it cost.
     fn send(&self, asked: &Asked, _stop: Option<&Stop>, grew: Option<Grew>) -> Result<Reply, Error> {
         let empty = json!({});
-        self.ask(&claude_asked(asked, &empty), grew)
+        let req_think = asked.get("requested_think").and_then(Value::as_str);
+        self.ask_with_requested(&claude_asked(asked, &empty), req_think, grew)
     }
 
     fn compact(&self, asked: &Asked) -> Result<(Reply, Vec<Value>), Error> {

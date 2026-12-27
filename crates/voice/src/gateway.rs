@@ -24,8 +24,8 @@
 
 use crate::asr::{Failed, Spoken};
 use crate::echo::Canceller;
-use crate::endpoint::{Endpointer, Judge, HOLD, THETA};
-use crate::listen::PAUSE;
+use crate::endpoint::{EndpointConfig, Endpointer, Judge};
+use crate::listen::command_config_for_lull;
 use crate::turns::{Over, Piece, Turns};
 use crate::words;
 use serde_json::{json, Value};
@@ -131,6 +131,8 @@ pub fn wait_socket(_stream: &TcpStream, _writable: bool, timeout: Duration) {
 pub trait Take: Send + Sync {
     /// Whether a short pause warrants a speculative final decode.
     fn on_lull(&self) -> bool { true }
+    /// Remote services may need a longer pause to avoid splitting a single paid request.
+    fn command_endpoint(&self) -> EndpointConfig { command_config_for_lull(self.on_lull()) }
     /// Add 16 kHz mono 16-bit little-endian audio.
     fn add(&self, pcm: &[u8]);
     /// Whether a partial decode would see enough new audio.
@@ -572,15 +574,9 @@ fn finish_pending(ws: &mut Socket, pending: &mut VecDeque<PendingFinal>) -> Resu
 
 /// An open microphone: every turn heard in it, until the client says it has ended.
 fn microphone(ws: &mut Socket, ears: &Ears, start: &Value) -> Result<(), String> {
-    // Final-only services submit each utterance once. Preserve their full
-    // silence tail so a hesitation cannot trigger a second cloud request.
     let mut first = ears.recognizer.as_ref().map(|_| Utterance::begin(ears, start)).transpose()?;
-    let (pause, hold) = if first.as_ref().is_some_and(|u| !u.take.on_lull()) {
-        (6,9)
-    } else {
-        (PAUSE,HOLD)
-    };
-    let mut turns = Turns::new(|| Endpointer::new((ears.judges)(), pause, THETA, hold));
+    let config = first.as_ref().map_or_else(crate::listen::open_mic_command_config, |u| u.take.command_endpoint());
+    let mut turns = Turns::new(|| Endpointer::with_config((ears.judges)(), config));
     let mut next_turn: u64 = 0;
     let mut active: Option<(u64, Utterance)> = None;   // the turn currently being spoken; none once it failed
     let mut active_no_rec: Option<u64> = None;         // turn id when running without a recognizer

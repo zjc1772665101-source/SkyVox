@@ -335,7 +335,7 @@ pub struct Core {
     pub esc_stopped: bool,
     final_at: Option<Num>,
     settling: Option<(Step, i64, Option<Element>)>,
-    speech_paused: bool,
+    pub(crate) speech_paused: bool,
     stopped: Vec<Words>,
     stops_heard: usize,
     switched: HashSet<String>,
@@ -545,7 +545,7 @@ impl Core {
         self.acting.as_ref().map(|a| a.action_id.clone())
     }
 
-    fn judging_id(&self) -> Option<String> {
+    pub(crate) fn judging_id(&self) -> Option<String> {
         self.judging.as_ref().map(|j| j.0.clone())
     }
 
@@ -1319,6 +1319,11 @@ impl Core {
     fn yes_checked(&mut self, ev: &YesChecked) -> Vec<Effect> {
         let Some(a) = self.answering.clone().filter(|a| a.0 == ev.request) else { return vec![] };   // taken back
         self.answering = None;
+        if self.cancelled {
+            self.yes = None;
+            self.after_answer = None;
+            return vec![];
+        }
         self.yes = if ev.yes && ev.error.is_empty() { Some(a.1) } else { None };
         let held = self.after_answer.take();
         let Some(held) = held.filter(|h| h.2 == self.version) else { return vec![] };
@@ -1376,6 +1381,9 @@ impl Core {
             return vec![];
         }
         self.observing = None;
+        if self.cancelled {
+            return vec![];
+        }
         match &ev.observation {
             None => self.strike(ev.t, &tr("The screen could not be read", &[])),
             Some(o) => self.seen(ev.t, o.clone()),
@@ -1712,6 +1720,9 @@ impl Core {
     fn probed(&mut self, ev: &Probed) -> Vec<Effect> {
         let Some(q) = self.probing.clone().filter(|q| q.0 == ev.request) else { return vec![] };
         self.probing = None;
+        if self.cancelled {
+            return vec![];
+        }
         let bar = self.bar_of(&q.1.kind).expect("a kind with a bar");
         if !ev.error.is_empty() || ev.p < bar {
             self.held = Some(q);
@@ -1906,7 +1917,13 @@ impl Core {
     fn done_checked(&mut self, ev: &DoneChecked) -> Vec<Effect> {
         let Some(j) = self.judging.clone().filter(|j| j.0 == ev.request) else { return vec![] };   // since voided
         self.judging = None;
-        if ev.done || !ev.error.is_empty() {
+        if self.cancelled {
+            return vec![];
+        }
+        if !ev.error.is_empty() {
+            return self.last_word(&Decision { kind: "say".into(), text: "未能核实任务是否完成。".into(), ..Decision::default() });
+        }
+        if ev.done {
             return self.last_word(&j.1);
         }
         if self.sent_back < self.cfg.check_done {
@@ -2059,6 +2076,9 @@ impl Core {
             return vec![];
         }
         self.unsettled = None;
+        if self.cancelled {
+            return vec![];
+        }
         if !ev.moved {
             return self.reply_stands();
         }
@@ -2428,6 +2448,9 @@ impl Core {
     }
 
     fn timer_up(&mut self, ev: &Timer) -> Vec<Effect> {
+        if self.cancelled {
+            return vec![];
+        }
         let name = ev.timer.as_str();
         let plan = self.planning.as_ref().map(|p| p.0.clone());
         if plan.as_ref().is_some_and(|p| name == format!("long:{p}")) && !self.paused {
@@ -2472,8 +2495,7 @@ impl Core {
             return self.slow_plan(ev.t);
         }
         if let Some(j) = self.judging.clone().filter(|j| name == format!("judge:{}", j.0)) {
-            self.judging = None;
-            return self.last_word(&j.1);
+            return self.done_checked(&DoneChecked { t: ev.t, request: j.0, done:false, why:String::new(), error:"timeout".into() });
         }
         if let Some(a) = self.answering.clone().filter(|a| name == format!("yes:{}", a.0)) {
             return self.yes_checked(&YesChecked { t: ev.t, request: a.0, yes: false, error: "timeout".into() });

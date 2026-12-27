@@ -6,6 +6,7 @@
 //! own picture.
 
 use super::ask::{ask, capture_hotkey_slot, CaptureOutcome};
+use super::guide_overlay;
 use super::hotkey::{HotkeyManager, RegisteredHotkeys};
 use super::input::{Input, MARK};
 use super::island;
@@ -14,6 +15,7 @@ use super::panel;
 use super::quick;
 use super::screen::{pixels, scale, Dib};
 use super::takeover::Takeover;
+use super::tts::EarconKind;
 use crate::agent::Agent;
 use crate::bubble::{self, BubbleState};
 use crate::canvas::{fill, lay, stroke, tint_alpha};
@@ -24,7 +26,10 @@ use crate::hotkey::{
     TalkPress, MOD_CONTROL,
 };
 use crate::island::approval::ApprovalCard;
-use crate::island::hub::{HubAction, HubSnapshot};
+use crate::island::hub::{
+    bg_jobs_stop_event, format_diagnostics_summary, interaction_mode_event, privacy_policy_event,
+    single_window_event, BgJobsSummary, HubAction, HubSnapshot, ReceiptSummary,
+};
 use crate::island::tokens::{ACCENT_APPROVE, ACCENT_THINK, BG_OBSIDIAN, TEXT_PRIMARY};
 use crate::island::ThinkingMeta;
 use crate::keys;
@@ -32,8 +37,11 @@ use crate::lang;
 use crate::model_menu::{self, Act, Entry};
 use crate::motion::{MotionGuard, MotionOutcome, MouseGuard};
 use crate::pose;
-use crate::settings::{next_qwen_idle_mins, AsrBackend, QwenIdlePolicy, Settings};
-use crate::tray::{Look, TrayMark};
+use crate::settings::{
+    next_qwen_idle_mins, set_active_skin, set_glass_ocean_enabled, AsrBackend,
+    InteractionModeSetting, QwenIdlePolicy, Settings, UiSkin,
+};
+use crate::tray::{format_tray_tooltip, Look, TrayMark};
 use crate::wire::{epoch, monotonic, Json};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -92,15 +100,86 @@ const ID_QUICK: usize = 9;
 const ID_GUARD_RELAXED: usize = 10;
 const ID_GUARD_CLICK_ONLY: usize = 11;
 const ID_GUARD_STRICT: usize = 12;
+const ID_GUARD_COEXIST: usize = 13;
 const ID_HK_LISTEN: usize = 20;
 const ID_HK_STOP: usize = 21;
 const ID_HK_PANEL: usize = 22;
 const ID_HK_QUICK: usize = 23;
 const ID_HK_RESET: usize = 24;
 const ID_HK_ALWAYS: usize = 25;
+const ID_SKIN_ASCII: usize = 30;
+const ID_SKIN_LIQUID_GLASS: usize = 31;
+const ID_SKIN_GLASS_OCEAN: usize = 32;
+const ID_MODE_COMMAND: usize = 40;
+const ID_MODE_DICTATION: usize = 41;
+const ID_MODE_GUIDE: usize = 42;
+const ID_PRIVACY_BLACKOUT: usize = 43;
+const ID_PRIVACY_NO_SHOTS: usize = 44;
+const ID_AUDIO_EARCONS: usize = 45;
+const ID_AUDIO_TTS: usize = 46;
+const ID_SINGLE_WINDOW: usize = 47;
+const ID_DIAGNOSTICS: usize = 48;
+const ID_STOP_BG_JOBS: usize = 49;
 const FIRST_ACT: usize = 100;           // the menu ids of the model part's choices, from here up
 
+/// Pre-cached auxiliary runtime state routed from `show()` and Control Center actions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShowAuxState {
+    pub receipt: Option<ReceiptSummary>,
+    pub bg_jobs: BgJobsSummary,
+    pub diagnostics_summary: String,
+    pub single_window_title: String,
+}
+
+/// Result of routing optional Wave B `show()` payloads (`"guide"`, `"receipt"`, `"bg_jobs"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AuxRouteOutcome {
+    pub guide_touched: bool,
+    pub receipt_touched: bool,
+    pub bg_jobs_touched: bool,
+    pub earcon: Option<EarconKind>,
+}
+
+/// Pure-logic router for optional Wave B `show()` payloads (`"guide"`, `"receipt"`, `"bg_jobs"`).
+/// Shared between live `ui::show()` and headless integration tests.
+pub fn route_aux_show(
+    what: &Json,
+    now_ms: u64,
+    aux: &mut ShowAuxState,
+    guide: &mut guide_overlay::GuideOverlayState,
+) -> AuxRouteOutcome {
+    let mut out = AuxRouteOutcome::default();
+    if what.is_empty() {
+        if guide.clear() {
+            out.guide_touched = true;
+        }
+        return out;
+    }
+    if let Some(guide_val) = what.get("guide") {
+        guide.apply_json(guide_val, now_ms);
+        out.guide_touched = true;
+    }
+    if let Some(receipt_val) = what.get("receipt") {
+        let parsed = ReceiptSummary::from_value(receipt_val);
+        if let Some(ref r) = parsed {
+            if r.is_local_done() {
+                out.earcon = Some(EarconKind::LocalDone);
+            } else if r.is_cancelled() {
+                out.earcon = Some(EarconKind::Cancelled);
+            }
+        }
+        aux.receipt = parsed;
+        out.receipt_touched = true;
+    }
+    if let Some(bg_val) = what.get("bg_jobs") {
+        aux.bg_jobs = BgJobsSummary::from_value(bg_val);
+        out.bg_jobs_touched = true;
+    }
+    out
+}
+
 enum UiCommand {
+    BackgroundVoice(bool),
     MicTap(bool),
     Stop,
     MenuAt(i32, i32),
@@ -127,6 +206,7 @@ struct Shown {
     caption: String,
     caption_until: f64,
     bubble: BubbleState,
+    aux: ShowAuxState,
 }
 
 pub struct Ui {
@@ -180,6 +260,8 @@ pub fn init(
     hotkeys_shared: Arc<RegisteredHotkeys>,
 ) {
     let trigger = TriggerKey::new(&settings.trigger);
+    set_active_skin(settings.skin);
+    set_glass_ocean_enabled(settings.glass_ocean);
     let _ = UI.set(Ui {
         input,
         motion,
@@ -214,6 +296,10 @@ fn ui() -> &'static Ui {
 
 pub fn keys_watched() -> bool {
     UI.get().map_or(false, |u| u.keys_watched.load(Ordering::Relaxed))
+}
+
+pub(super) fn interaction_mode() -> &'static str {
+    UI.get().map(|u| u.settings.lock().unwrap().interaction_mode.as_str()).unwrap_or("command")
 }
 
 pub fn hook_active() -> bool {
@@ -270,6 +356,10 @@ fn clear_bubble() {
 /// and pops a fade-out HUD bubble when the panel is hidden. From any thread.
 pub fn show(what: &Json) {
     let Some(u) = UI.get() else { return };
+    if let Some(on) = what.get("bg_voice").and_then(Value::as_bool) {
+        enqueue_cmd(UiCommand::BackgroundVoice(on));
+        return;
+    }
     let mut auxiliary = false;
     if let Some(line) = what.get("chat").and_then(Value::as_object) {
         auxiliary = true;
@@ -291,8 +381,76 @@ pub fn show(what: &Json) {
         drop(last);
         island::refresh();
     }
-    if auxiliary && !what.contains_key("ask") {
-        return;
+
+    // Optional Wave B auxiliary payloads: "guide", "receipt", "bg_jobs" (100% backward compatible).
+    let now_ms = guide_overlay::now_ms();
+    let mut wave_b_touched = false;
+    let mut receipt_earcon: Option<EarconKind> = None;
+    let mut bg_jobs_touched = false;
+    let mut receipt_compact: Option<String> = None;
+
+    if let Some(guide_val) = what.get("guide") {
+        wave_b_touched = true;
+        guide_overlay::apply_show_payload(guide_val, now_ms);
+    } else if what.is_empty() {
+        guide_overlay::clear();
+    }
+    if what.contains_key("receipt") || what.contains_key("bg_jobs") {
+        wave_b_touched = true;
+        let mut s = u.shown.lock().unwrap();
+        if let Some(receipt_val) = what.get("receipt") {
+            let parsed = ReceiptSummary::from_value(receipt_val);
+            if let Some(ref r) = parsed {
+                if r.is_local_done() {
+                    receipt_earcon = Some(EarconKind::LocalDone);
+                } else if r.is_cancelled() {
+                    receipt_earcon = Some(EarconKind::Cancelled);
+                }
+                if !r.compact_line.is_empty() {
+                    receipt_compact = Some(r.compact_line.clone());
+                }
+            }
+            s.aux.receipt = parsed;
+        }
+        if let Some(bg_val) = what.get("bg_jobs") {
+            s.aux.bg_jobs = BgJobsSummary::from_value(bg_val);
+            bg_jobs_touched = true;
+        }
+    }
+    if let Some(kind) = receipt_earcon {
+        super::play_earcon(kind);
+    }
+
+    let has_primary = what.is_empty()
+        || what.contains_key("ask")
+        || what.contains_key("caption")
+        || what.contains_key("status")
+        || what.contains_key("label")
+        || what.contains_key("state")
+        || what.contains_key("ring")
+        || what.contains_key("box");
+
+    if !has_primary {
+        if let Some(line) = receipt_compact {
+            let now = monotonic();
+            let mut s = u.shown.lock().unwrap();
+            if !s.thinking && s.approval.is_none() {
+                s.line = line;
+                s.line_until = Some(now + LINE_STAYS);
+            }
+        }
+        if wave_b_touched {
+            island::refresh();
+        }
+        if bg_jobs_touched {
+            post(&u.tray, WM_REFRESH, 0);
+        }
+        if auxiliary || wave_b_touched {
+            return;
+        }
+    }
+    if bg_jobs_touched {
+        post(&u.tray, WM_REFRESH, 0);
     }
     let now = monotonic();
     {
@@ -387,7 +545,7 @@ pub fn show(what: &Json) {
     island::refresh();
 }
 
-fn caption(text: &str) {
+pub(super) fn caption(text: &str) {
     let mut m = Json::new();
     m.insert("caption".into(), json!(text));
     show(&m);
@@ -460,7 +618,7 @@ fn schedule_overlay_timer(hwnd: HWND, next_ms: Option<u32>) {
 
 fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
     let u = ui();
-    let (line, line_until, caption, reply, reply_needs_fast_timer, thinking, thinking_meta, approval) = {
+    let (line, line_until, caption, reply, reply_needs_fast_timer, thinking, thinking_meta, approval, aux) = {
         let mut sh = u.shown.lock().unwrap();
         if sh.line_until.map_or(false, |t| now >= t) {
             sh.line.clear();
@@ -483,6 +641,7 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
             sh.thinking,
             sh.thinking_meta.clone(),
             sh.approval.clone(),
+            if hub_open { Some(sh.aux.clone()) } else { None },
         )
     };
     let (connected, listening, always, acting, loudness) = match u.agent.get() {
@@ -498,6 +657,10 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
         }
         None => (false, false, false, false, 0.0),
     };
+    let (skin, glass_ocean) = {
+        let st = u.settings.lock().unwrap();
+        (st.skin, st.glass_ocean)
+    };
     let hub = hub_open.then(|| {
         let (
             mouse_guard,
@@ -508,6 +671,11 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
             custom_stt_key,
             qwen_idle_policy,
             qwen_idle_mins,
+            interaction_mode,
+            privacy_blackout,
+            no_shots,
+            earcons_enabled,
+            tts_enabled,
         ) = {
             let st = u.settings.lock().unwrap();
             (
@@ -519,6 +687,11 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
                 st.custom_stt_key.clone(),
                 st.qwen_idle_policy,
                 st.qwen_idle_mins,
+                st.interaction_mode,
+                st.privacy_blackout,
+                st.no_shots,
+                st.earcons_enabled,
+                st.tts_enabled,
             )
         };
         let providers = u.status.lock().unwrap();
@@ -532,6 +705,20 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
         snap.qwen_idle_policy = qwen_idle_policy;
         snap.qwen_directml = std::env::var_os("SKYVOX_QWEN_DIRECTML").is_some();
         snap.qwen_idle_mins = qwen_idle_mins;
+        snap.skin = skin;
+        snap.glass_ocean = glass_ocean;
+        snap.interaction_mode = interaction_mode;
+        snap.privacy_blackout = privacy_blackout;
+        snap.no_shots = no_shots;
+        snap.earcons_enabled = earcons_enabled;
+        snap.tts_enabled = tts_enabled;
+        snap.single_window_locked = super::single_window_scope().is_some();
+        if let Some(aux) = aux {
+            snap.single_window_title = aux.single_window_title;
+            snap.diagnostics_summary = aux.diagnostics_summary;
+            snap.last_receipt = aux.receipt;
+            snap.bg_jobs = aux.bg_jobs;
+        }
         snap.update_available = u.update_available.lock().unwrap().clone();
         snap.island_shown = island::enabled();
         let active = super::hotkey::bindings();
@@ -556,6 +743,8 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
         reply,
         reply_needs_fast_timer,
         approval,
+        skin,
+        glass_ocean,
         hub,
     }
 }
@@ -899,7 +1088,7 @@ fn light_taskbar() -> bool {
 }
 
 /// Whether the user has Windows show no animations (Settings, Accessibility, Visual effects).
-fn less_motion() -> bool {
+pub(super) fn less_motion() -> bool {
     let mut moves = TRUE;
     let read = unsafe {
         SystemParametersInfoW(
@@ -1027,11 +1216,16 @@ fn tray(hwnd: HWND, add: bool) {
                 due: f64::INFINITY,
             });
             t.look = look;
-            let tip = if lang::code() == "zh" {
-                format!("SkyVox：{}", s.line())
-            } else {
-                format!("SkyVox: {}", s.line())
-            };
+            let mode = ui().settings.lock().unwrap().interaction_mode;
+            let bg_running = ui().shown.lock().unwrap().aux.bg_jobs.running;
+            let single_locked = super::single_window_scope().is_some();
+            let tip = format_tray_tooltip(
+                &s.line(),
+                if mode == InteractionModeSetting::Command { "" } else { mode.label() },
+                bg_running,
+                single_locked,
+                lang::code() == "zh",
+            );
             t.show(hwnd, if add { NIM_ADD } else { NIM_MODIFY }, Some(&tip), heard(agent));
         }
         // Come in while the taskbar takes an icon (a message sent to this window is handled then): done after it.
@@ -1119,6 +1313,10 @@ fn said_listening(agent: &Agent) {
 
 fn listen(on: bool) {
     let Some(agent) = ui().agent.get() else { return };
+    if on {
+        super::stop_speaking();
+        super::play_earcon(EarconKind::ListenStart);
+    }
     agent.ear.set_listening(on);
     said_listening(agent);
 }
@@ -1140,6 +1338,7 @@ fn chose_always(on: bool) {
 
 /// The trigger key tapped, global listen hotkey pressed, or tray icon clicked, once or twice quickly.
 fn tapped(twice: bool) {
+    super::stop_speaking();
     cancel_talk();
     let Some(agent) = ui().agent.get() else { return };
     match agent.ear.tapped(twice) {
@@ -1170,7 +1369,9 @@ fn set_island_shown(on: bool) {
 }
 
 fn emergency_stop() {
+    super::stop_speaking();
     cancel_talk();
+    guide_overlay::on_escape();
     let u = ui();
     u.takeover.bump();
     u.input.release_all();
@@ -1179,6 +1380,7 @@ fn emergency_stop() {
     if let Some(agent) = u.agent.get() {
         agent.hand.escaped(monotonic());
     }
+    super::play_earcon(EarconKind::Cancelled);
     caption(&lang::tr("Stopped", &[]));
 }
 
@@ -1187,6 +1389,7 @@ fn submit_typed(text: String) {
     if trimmed.is_empty() {
         return;
     }
+    super::stop_speaking();
     if let Some(agent) = ui().agent.get() {
         if let Value::Object(ev) = json!({"kind": "typed", "text": trimmed}) {
             agent.inbox.post(ev);
@@ -1213,12 +1416,9 @@ fn handle_hub_action(action: HubAction) {
     let u = ui();
     match action {
         HubAction::Close | HubAction::Navigate(_) | HubAction::ResetPosition => {}
+        HubAction::EditInstructions => super::ask::edit_instructions(),
         HubAction::SetAsrBackend(backend) => {
             set_asr_backend(backend);
-            island::refresh();
-        }
-        HubAction::ConfigureCustomStt => {
-            configure_custom_stt(false);
             island::refresh();
         }
         HubAction::SetQwenIdlePolicy(policy) => {
@@ -1228,6 +1428,36 @@ fn handle_hub_action(action: HubAction) {
         HubAction::CycleQwenIdleMins => {
             cycle_qwen_idle_mins();
             island::refresh();
+        }
+        HubAction::SetSkin(skin) => {
+            set_skin(skin);
+        }
+        HubAction::ToggleGlassOcean => {
+            toggle_glass_ocean();
+        }
+        HubAction::SetInteractionMode(mode) => {
+            set_interaction_mode(mode);
+        }
+        HubAction::TogglePrivacyBlackout => {
+            toggle_privacy_blackout();
+        }
+        HubAction::ToggleNoShots => {
+            toggle_no_shots();
+        }
+        HubAction::ToggleEarcons => {
+            toggle_earcons();
+        }
+        HubAction::ToggleTts => {
+            toggle_tts();
+        }
+        HubAction::ToggleSingleWindow => {
+            toggle_single_window();
+        }
+        HubAction::RunDiagnostics => {
+            run_diagnostics();
+        }
+        HubAction::StopBgJobs => {
+            background_menu();
         }
         HubAction::ToggleIsland => set_island_shown(!island::enabled()),
         HubAction::CheckUpdate => trigger_update_or_check(),
@@ -1285,6 +1515,20 @@ fn drain_island_commands() {
     for cmd in cmds {
         match cmd {
             UiCommand::MicTap(twice) => tapped(twice),
+            UiCommand::BackgroundVoice(on) => {
+                if let Some(agent) = ui().agent.get() {
+                    if on {
+                        island::close_hub_if_open();
+                        cancel_talk();
+                        if !agent.ear.always() { listen(true); }
+                        caption(if lang::code()=="zh" { "后台分身 · 请说任务，说完轻按说话键结束" }
+                            else { "Background · Speak, then tap Talk to finish" });
+                        island::wake();
+                    } else if !agent.ear.always() && agent.ear.listening() {
+                        listen(false);
+                    }
+                }
+            }
             UiCommand::Stop => emergency_stop(),
             UiCommand::MenuAt(x, y) => {
                 menu_at(HWND(ui().tray.load(Ordering::Relaxed) as *mut _), Some((x, y)));
@@ -1304,10 +1548,235 @@ fn drain_island_commands() {
     }
 }
 
+fn set_skin(skin: UiSkin) {
+    set(|s| s.skin = skin);
+    set_active_skin(skin);
+    island::refresh();
+    panel::refresh();
+    quick::refresh_skin();
+    let zh = lang::code() == "zh";
+    caption(&if zh {
+        format!("皮肤已切换：{}", skin.label())
+    } else {
+        format!("Skin switched to {}", skin.label())
+    });
+}
+
+fn toggle_glass_ocean() {
+    let next = !ui().settings.lock().unwrap().glass_ocean;
+    set(|s| s.glass_ocean = next);
+    set_glass_ocean_enabled(next);
+    island::refresh();
+    panel::refresh();
+    let zh = lang::code() == "zh";
+    caption(match (zh, next) {
+        (true, true) => "液态玻璃海洋背景：已开启",
+        (true, false) => "液态玻璃海洋背景：已关闭",
+        (false, true) => "Liquid Glass ocean backdrop: On",
+        (false, false) => "Liquid Glass ocean backdrop: Off",
+    });
+}
+
+fn set_interaction_mode(mode: InteractionModeSetting) {
+    set(|s| s.interaction_mode = mode);
+    if mode != InteractionModeSetting::Guide {
+        guide_overlay::clear();
+    }
+    if let Some(agent) = ui().agent.get() {
+        agent.inbox.post(interaction_mode_event(mode));
+    }
+    island::refresh();
+    post(&ui().tray, WM_REFRESH, 0);
+    let zh = lang::code() == "zh";
+    caption(&if zh {
+        format!("交互模式：{}", mode.label())
+    } else {
+        format!("Interaction mode: {}", mode.label())
+    });
+}
+
+fn toggle_privacy_blackout() {
+    let (next, no_shots, policy) = {
+        let mut s = ui().settings.lock().unwrap();
+        s.privacy_blackout = !s.privacy_blackout;
+        let res = (s.privacy_blackout, s.no_shots, s.privacy_policy());
+        s.save(&settings_file());
+        res
+    };
+    super::set_privacy_policy(policy);
+    if let Some(agent) = ui().agent.get() {
+        agent.inbox.post(privacy_policy_event(next, no_shots));
+    }
+    island::refresh();
+    let zh = lang::code() == "zh";
+    caption(match (zh, next) {
+        (true, true) => "隐私打码：已开启",
+        (true, false) => "隐私打码：已关闭",
+        (false, true) => "Privacy blackout: On",
+        (false, false) => "Privacy blackout: Off",
+    });
+}
+
+fn toggle_no_shots() {
+    let (blackout, next, policy) = {
+        let mut s = ui().settings.lock().unwrap();
+        s.no_shots = !s.no_shots;
+        let res = (s.privacy_blackout, s.no_shots, s.privacy_policy());
+        s.save(&settings_file());
+        res
+    };
+    super::set_privacy_policy(policy);
+    if let Some(agent) = ui().agent.get() {
+        agent.inbox.post(privacy_policy_event(blackout, next));
+    }
+    island::refresh();
+    let zh = lang::code() == "zh";
+    caption(match (zh, next) {
+        (true, true) => "无图留存已开启，截图可发给模型，不在本地保存",
+        (true, false) => "无图留存：已关闭",
+        (false, true) => "Screenshots can reach the model without being saved locally",
+        (false, false) => "Local screenshot saving allowed",
+    });
+}
+
+fn toggle_earcons() {
+    let next = !ui().settings.lock().unwrap().earcons_enabled;
+    set(|s| s.earcons_enabled = next);
+    super::set_earcons_enabled(next);
+    if next {
+        super::play_earcon(EarconKind::LocalDone);
+    }
+    island::refresh();
+    let zh = lang::code() == "zh";
+    caption(match (zh, next) {
+        (true, true) => "轻提示音：已开启",
+        (true, false) => "轻提示音：已关闭",
+        (false, true) => "Soft earcons: On",
+        (false, false) => "Soft earcons: Off",
+    });
+}
+
+fn toggle_tts() {
+    let next = !ui().settings.lock().unwrap().tts_enabled;
+    set(|s| s.tts_enabled = next);
+    super::set_tts_enabled(next);
+    island::refresh();
+    let zh = lang::code() == "zh";
+    if next && super::speak_brief(if zh { "语音播报已开启" } else { "Voice feedback on" }).is_err() {
+        caption(if zh { "语音播报不可用，请检查 Windows 语音包" } else { "Windows speech unavailable" });
+        return;
+    }
+    caption(match (zh, next) {
+        (true, true) => "语音播报：已开启",
+        (true, false) => "语音播报：已关闭",
+        (false, true) => "Voice brief (TTS): On",
+        (false, false) => "Voice brief (TTS): Off",
+    });
+}
+
+fn toggle_single_window() {
+    let zh = lang::code() == "zh";
+    if super::single_window_scope().is_some() {
+        super::clear_single_window_scope();
+        ui().shown.lock().unwrap().aux.single_window_title.clear();
+        if let Some(agent) = ui().agent.get() {
+            agent.inbox.post(single_window_event(false, None));
+        }
+        caption(if zh { "已解除单窗锁定" } else { "Single-window lock released" });
+    } else {
+        match super::lock_foreground_window() {
+            Ok((scope, title)) => {
+                ui().shown.lock().unwrap().aux.single_window_title = title.clone();
+                if let Some(agent) = ui().agent.get() {
+                    agent.inbox.post(single_window_event(true, Some(scope.hwnd)));
+                }
+                let shown_name = if title.is_empty() {
+                    format!("0x{:x}", scope.hwnd)
+                } else {
+                    title
+                };
+                caption(&if zh {
+                    format!("已锁定单窗：{shown_name}")
+                } else {
+                    format!("Locked to window: {shown_name}")
+                });
+            }
+            Err(_) => {
+                caption(if zh {
+                    "未找到可锁定的目标窗口"
+                } else {
+                    "No target application window to lock"
+                });
+            }
+        }
+    }
+    island::refresh();
+    post(&ui().tray, WM_REFRESH, 0);
+}
+
+fn run_diagnostics() {
+    let diag = super::diagnostics_snapshot();
+    let summary = format_diagnostics_summary(&diag);
+    ui().shown.lock().unwrap().aux.diagnostics_summary = summary.clone();
+    caption(&summary);
+    island::refresh();
+}
+
+fn background_menu() {
+    let jobs = ui().shown.lock().unwrap().aux.bg_jobs.clone();
+    let zh = lang::code() == "zh";
+    let command = ui().settings.lock().unwrap().interaction_mode == InteractionModeSetting::Command;
+    if jobs.running > 0 || command {
+        let Some(agent) = ui().agent.get() else { return };
+        let hwnd = HWND(ui().tray.load(Ordering::Relaxed) as *mut _);
+        let choice = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            if command && jobs.running < 4 {
+                let _ = AppendMenuW(menu, MF_STRING, 1, &HSTRING::from(if zh { "语音交代任务" } else { "Speak a task" }));
+                let _ = AppendMenuW(menu, MF_STRING, 2, &HSTRING::from(if zh { "输入文字…" } else { "Type a task…" }));
+                if jobs.running > 0 { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None); }
+            }
+            for (i,(_,title)) in jobs.tasks.iter().enumerate() {
+                let stop = if zh { "停止" } else { "Stop" };
+                let _ = AppendMenuW(menu, MF_STRING, 10+i, &HSTRING::from(format!("{stop} {}", title.replace('&',"&&"))));
+            }
+            if jobs.running > 0 {
+                let _ = AppendMenuW(menu, MF_STRING, 3, &HSTRING::from(if zh { "停止全部后台任务" } else { "Stop all background jobs" }));
+            }
+            let mut point = POINT::default();
+            let _ = GetCursorPos(&mut point);
+            let _ = SetForegroundWindow(hwnd);
+            let result = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, None, hwnd, None).0;
+            let _ = DestroyMenu(menu);
+            result
+        };
+        match choice {
+            1 => agent.inbox.post(serde_json::from_value(serde_json::json!({"kind":"bg_voice"})).unwrap()),
+            2 => quick::open_background(),
+            3 => agent.inbox.post(bg_jobs_stop_event(None)),
+            n if n >= 10 => if let Some((number,_)) = jobs.tasks.get((n-10) as usize) {
+                agent.inbox.post(serde_json::from_value(serde_json::json!({"kind":"bg_jobs_stop","number":number})).unwrap());
+            },
+            _ => {}
+        }
+    } else {
+        caption(if zh { "请先切换到命令模式" } else { "Switch to command mode first" });
+    }
+    island::refresh();
+    post(&ui().tray, WM_REFRESH, 0);
+}
+
 fn set_mouse_guard(mode: MouseGuard) {
     ui().motion.lock().unwrap().set_mode(mode);
     set(|s| s.mouse_guard = mode);
     let label = match mode {
+        MouseGuard::Coexist => {
+            if lang::code() == "zh" {
+                "共生".into()
+            } else {
+                "Coexist".into()
+            }
+        }
         MouseGuard::Relaxed => lang::tr("Relaxed", &[]),
         MouseGuard::ClickOnly => lang::tr("Click or key only", &[]),
         MouseGuard::Strict => lang::tr("Strict", &[]),
@@ -1629,9 +2098,33 @@ fn set_asr_backend(backend: AsrBackend) {
         let st = ui().settings.lock().unwrap();
         (st.asr_backend, !st.custom_stt_url.trim().is_empty())
     };
-    if backend == AsrBackend::CustomApi && !has_custom_url {
-        configure_custom_stt(true);
-        return;
+    if backend == AsrBackend::CustomApi {
+        if current == backend { return configure_custom_stt(true); }
+        let zh = lang::code() == "zh";
+        let hwnd = HWND(ui().tray.load(Ordering::Relaxed) as *mut _);
+        let choice = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            let first = match (has_custom_url, zh) {
+                (true, true) => "启用已保存的接口",
+                (true, false) => "Use saved endpoint",
+                (false, true) => "配置并启用…",
+                (false, false) => "Configure and enable…",
+            };
+            let _ = AppendMenuW(menu, MF_STRING, 1, &HSTRING::from(first));
+            let _ = AppendMenuW(menu, MF_STRING, 2, &HSTRING::from(if zh { "仅编辑配置…" } else { "Edit without switching…" }));
+            let mut point = POINT::default();
+            let _ = GetCursorPos(&mut point);
+            let _ = SetForegroundWindow(hwnd);
+            let result = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, None, hwnd, None).0;
+            let _ = DestroyMenu(menu);
+            result
+        };
+        match choice {
+            1 if has_custom_url => {}
+            1 => return configure_custom_stt(true),
+            2 => return configure_custom_stt(false),
+            _ => return,
+        }
     }
     let install_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
     let ready = crate::settings::asr_model_ready(backend, install_dir.as_deref(), &crate::settings::hf_hub_dir());
@@ -1867,10 +2360,33 @@ fn menu(hwnd: HWND) {
 fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
     let Some(agent) = ui().agent.get() else { return };
     let s = agent.menu_state();
-    let (guard_mode, hk_cfg) = {
+    let (
+        guard_mode,
+        hk_cfg,
+        current_skin,
+        glass_ocean,
+        interaction_mode,
+        privacy_blackout,
+        no_shots,
+        earcons_enabled,
+        tts_enabled,
+    ) = {
         let st = ui().settings.lock().unwrap();
-        (st.mouse_guard, st.hotkeys.clone())
+        (
+            st.mouse_guard,
+            st.hotkeys.clone(),
+            st.skin,
+            st.glass_ocean,
+            st.interaction_mode,
+            st.privacy_blackout,
+            st.no_shots,
+            st.earcons_enabled,
+            st.tts_enabled,
+        )
     };
+    let bg_running = ui().shown.lock().unwrap().aux.bg_jobs.running;
+    let single_locked = super::single_window_scope().is_some();
+    let zh = lang::code() == "zh";
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let add = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
@@ -1903,21 +2419,117 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
             &lang::tr(if island::enabled() { "Hide top island" } else { "Show top island" }, &[]),
         );
 
+        // Interaction mode submenu (Command / Dictation / Guide)
+        if let Ok(mode_sub) = CreatePopupMenu() {
+            let add_m = |id: usize, active: bool, text: &str| {
+                let flags = MF_STRING | if active { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(mode_sub, flags, id, &HSTRING::from(text));
+            };
+            add_m(
+                ID_MODE_COMMAND,
+                interaction_mode == InteractionModeSetting::Command,
+                InteractionModeSetting::Command.label(),
+            );
+            add_m(
+                ID_MODE_DICTATION,
+                interaction_mode == InteractionModeSetting::Dictation,
+                InteractionModeSetting::Dictation.label(),
+            );
+            add_m(
+                ID_MODE_GUIDE,
+                interaction_mode == InteractionModeSetting::Guide,
+                InteractionModeSetting::Guide.label(),
+            );
+            let title = if zh { "交互模式" } else { "Interaction mode" };
+            let _ = AppendMenuW(m, MF_POPUP, mode_sub.0 as usize, &HSTRING::from(title));
+        }
+
+        // Privacy & Audio feedback submenu
+        if let Ok(priv_sub) = CreatePopupMenu() {
+            let add_p = |id: usize, active: bool, text: &str| {
+                let flags = MF_STRING | if active { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(priv_sub, flags, id, &HSTRING::from(text));
+            };
+            add_p(ID_PRIVACY_BLACKOUT, privacy_blackout, if zh { "隐私打码" } else { "Privacy blackout" });
+            add_p(ID_PRIVACY_NO_SHOTS, no_shots, if zh { "无图留存" } else { "Don't save screenshots" });
+            let _ = AppendMenuW(priv_sub, MF_SEPARATOR, 0, None);
+            add_p(ID_AUDIO_EARCONS, earcons_enabled, if zh { "轻提示音" } else { "Soft earcons" });
+            add_p(ID_AUDIO_TTS, tts_enabled, if zh { "语音播报" } else { "Voice brief (TTS)" });
+            let title = if zh { "隐私与听觉" } else { "Privacy & audio" };
+            let _ = AppendMenuW(m, MF_POPUP, priv_sub.0 as usize, &HSTRING::from(title));
+        }
+
+        add(
+            MF_STRING | if single_locked { MF_CHECKED } else { MF_UNCHECKED },
+            ID_SINGLE_WINDOW,
+            if single_locked {
+                if zh { "解除单窗锁定" } else { "Unlock single window" }
+            } else if zh {
+                "锁定单窗"
+            } else {
+                "Lock single window"
+            },
+        );
+        add(MF_STRING, ID_DIAGNOSTICS, if zh { "运行体检" } else { "Run diagnostics" });
+        if bg_running > 0 {
+            let label = if zh {
+                format!("管理后台分身 ({bg_running})…")
+            } else {
+                format!("Manage background jobs ({bg_running})…")
+            };
+            add(MF_STRING, ID_STOP_BG_JOBS, &label);
+        } else {
+            add(MF_STRING, ID_STOP_BG_JOBS, if zh { "新建后台任务…" } else { "New background job…" });
+        }
+
+        // Skin / Appearance submenu
+        if let Ok(skin_sub) = CreatePopupMenu() {
+            let add_s = |id: usize, active: bool, text: &str| {
+                let flags = MF_STRING | if active { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(skin_sub, flags, id, &HSTRING::from(text));
+            };
+            add_s(ID_SKIN_ASCII, current_skin == UiSkin::Ascii, UiSkin::Ascii.label());
+            add_s(
+                ID_SKIN_LIQUID_GLASS,
+                current_skin == UiSkin::LiquidGlass,
+                UiSkin::LiquidGlass.label(),
+            );
+            let _ = AppendMenuW(skin_sub, MF_SEPARATOR, 0, &HSTRING::from(""));
+            let ocean_label = if lang::code() == "zh" {
+                "海洋背景（点阵鲨鱼与鱼群）"
+            } else {
+                "Ocean backdrop (ASCII sharks & fish)"
+            };
+            add_s(ID_SKIN_GLASS_OCEAN, glass_ocean, ocean_label);
+            let title = if lang::code() == "zh" { "外观皮肤" } else { "Skin" };
+            let _ = AppendMenuW(m, MF_POPUP, skin_sub.0 as usize, &HSTRING::from(title));
+        }
+
         // Mouse guard submenu
         if let Ok(guard_sub) = CreatePopupMenu() {
             let add_g = |id: usize, active: bool, text: &str| {
                 let flags = MF_STRING | if active { MF_CHECKED } else { MF_UNCHECKED };
                 let _ = AppendMenuW(guard_sub, flags, id, &HSTRING::from(text));
             };
+            let coexist_text = if lang::code() == "zh" {
+                "共生（默认，自由共用鼠标，点击时瞬借瞬还）"
+            } else {
+                "Coexist (default, share mouse freely & borrow briefly)"
+            };
             add_g(
-                ID_GUARD_RELAXED,
-                guard_mode == MouseGuard::Relaxed,
-                &lang::tr("Relaxed (default, ignore small bumps)", &[]),
+                ID_GUARD_COEXIST,
+                guard_mode == MouseGuard::Coexist,
+                coexist_text,
             );
             add_g(
                 ID_GUARD_CLICK_ONLY,
                 guard_mode == MouseGuard::ClickOnly,
                 &lang::tr("Click or key only (ignore mouse moves)", &[]),
+            );
+            add_g(
+                ID_GUARD_RELAXED,
+                guard_mode == MouseGuard::Relaxed,
+                &lang::tr("Relaxed (ignore small bumps)", &[]),
             );
             add_g(
                 ID_GUARD_STRICT,
@@ -2006,9 +2618,23 @@ fn menu_at(hwnd: HWND, anchor: Option<(i32, i32)>) {
             ID_QUICK => quick::open_from(previous),
             ID_PANEL => set_panel_shown(!panel::shown()),
             ID_ISLAND => set_island_shown(!island::enabled()),
+            ID_GUARD_COEXIST => set_mouse_guard(MouseGuard::Coexist),
             ID_GUARD_RELAXED => set_mouse_guard(MouseGuard::Relaxed),
             ID_GUARD_CLICK_ONLY => set_mouse_guard(MouseGuard::ClickOnly),
             ID_GUARD_STRICT => set_mouse_guard(MouseGuard::Strict),
+            ID_SKIN_ASCII => set_skin(UiSkin::Ascii),
+            ID_SKIN_LIQUID_GLASS => set_skin(UiSkin::LiquidGlass),
+            ID_SKIN_GLASS_OCEAN => toggle_glass_ocean(),
+            ID_MODE_COMMAND => set_interaction_mode(InteractionModeSetting::Command),
+            ID_MODE_DICTATION => set_interaction_mode(InteractionModeSetting::Dictation),
+            ID_MODE_GUIDE => set_interaction_mode(InteractionModeSetting::Guide),
+            ID_PRIVACY_BLACKOUT => toggle_privacy_blackout(),
+            ID_PRIVACY_NO_SHOTS => toggle_no_shots(),
+            ID_AUDIO_EARCONS => toggle_earcons(),
+            ID_AUDIO_TTS => toggle_tts(),
+            ID_SINGLE_WINDOW => toggle_single_window(),
+            ID_DIAGNOSTICS => run_diagnostics(),
+            ID_STOP_BG_JOBS => background_menu(),
             ID_HK_LISTEN => edit_hotkey(HotkeyAction::Listen),
             ID_HK_ALWAYS => edit_hotkey(HotkeyAction::AlwaysListen),
             ID_HK_STOP => edit_hotkey(HotkeyAction::Stop),
@@ -2157,7 +2783,20 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
         }
         WM_LEGACY_KEY => seen_key((w.0 >> 1) as u16, w.0 & 1 != 0),
-        WM_HUB_ESCAPE => { if !quick::is_focused() { island::close_hub_if_open(); } }
+        WM_HUB_ESCAPE => {
+            guide_overlay::on_escape();
+            if !quick::is_focused() && !island::close_hub_if_open() {
+                let u = ui();
+                let acting = u.agent.get().is_some_and(|a| a.menu_state().acting())
+                    || {
+                        let sh = u.shown.lock().unwrap();
+                        sh.thinking || sh.approval.is_some()
+                    };
+                if acting {
+                    emergency_stop();
+                }
+            }
+        }
         WM_CANCEL_TALK => {
             if TALK.with(|s| s.borrow_mut().lost_release()) {
                 listen(false);
@@ -2177,6 +2816,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_VOICE => moved(hwnd, true),
         WM_TAPPED => tapped(w.0 == 1),
         WM_ESCAPE => {
+            guide_overlay::on_escape();
             TALK.with(|s| s.borrow_mut().cancel());
             ui().confirming_always.store(false, Ordering::Release);
             ui().input.release_all();
@@ -2271,6 +2911,7 @@ fn stop_keyboard(u: &Ui) {
 
 /// Safely resets any stale `TalkPress` state on foreground switch if the physical listen key is no longer held.
 pub fn on_foreground_change() {
+    guide_overlay::on_foreground_window_changed(&super::foreground_window_id());
     let Some(u) = UI.get() else { return };
     let stale = super::hotkey::bindings()
         .all_for(HotkeyAction::Listen).into_iter().flatten()
@@ -2400,8 +3041,11 @@ fn seen_key(vk: u16, down: bool) {
     if quick::is_focused() || EDITING_HOTKEY.with(Cell::get) {
         return;
     }
-    if vk == 0x1B && down && island::close_hub_if_open() {
-        return;
+    if vk == 0x1B && down {
+        guide_overlay::on_escape();
+        if island::close_hub_if_open() {
+            return;
+        }
     }
     let u = ui();
     let Some(agent) = u.agent.get() else { return };
@@ -2420,9 +3064,15 @@ fn seen_key(vk: u16, down: bool) {
             if !down || repeat || keys::is_modifier_vk(vk) {
                 return;                                 // a modifier alone changes nothing on the screen
             }
+            let is_escape = vk == 0x1B;
+            let outcome = u.motion.lock().unwrap().on_key(is_escape, now);
+            if outcome != MotionOutcome::Takeover {
+                return;
+            }
             u.takeover.bump();
             fade_overlay_on_takeover();
-            if vk == 0x1B {
+            if is_escape {
+                super::stop_speaking();
                 agent.hand.escaped(now);
                 post(&u.tray, WM_ESCAPE, 0);
             } else {
@@ -2472,10 +3122,12 @@ fn seen_mouse(event: u32, pt: POINT) {
             }
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            let _ = u.motion.lock().unwrap().on_press(Some(pos), now);
-            u.takeover.bump();
-            fade_overlay_on_takeover();
-            agent.hand.moved(true);
+            let outcome = u.motion.lock().unwrap().on_press(Some(pos), now);
+            if outcome == MotionOutcome::Takeover {
+                u.takeover.bump();
+                fade_overlay_on_takeover();
+                agent.hand.moved(true);
+            }
         }
         _ => {}
     }
@@ -2556,6 +3208,7 @@ fn cleanup_on_ui_thread() {
         *c.borrow_mut() = None; // drops Dib, releasing HDC and HBITMAP
     });
     quick::destroy();
+    guide_overlay::destroy();
     island::destroy();
     panel::destroy();
     u.cleanup_finished.store(true, Ordering::Release);
@@ -2715,6 +3368,7 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
     );
     panel::show(shows);
     quick::create(quick::Asks { submit: submit_typed });
+    guide_overlay::init();
     island::create(
         island_pos,
         island::Asks {

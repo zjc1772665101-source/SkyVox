@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use kalino_base::exceptions::Exception;
+use kalino_base::protocol::{ActionResultState,InteractionMode};
 use kalino_base::hosts::nearby;
 use kalino_base::json;
 use kalino_base::lang::tr;
@@ -42,13 +43,13 @@ use kalino_desktop::drive::Desktop;
 use kalino_desktop::mcp::Client as McpClient;
 use kalino_judge::aim::{aim, found, found_in_window, other_than, reads_as, Found, Reading, REACH, REACH_BUDGET,
                         WINDOW_BUDGET};
-use kalino_judge::gate::{admit, GateState};
+use kalino_judge::gate::{admit, may_retry_or_fallback, GateState, WriteCommitGuard};
 use kalino_judge::safety::{delete_key, edits_entry, for_deleting_alone, framed, lands_on, refuse, same_act, same_doing,
                             KEYPAD_REACH, SAME_POINT};
 use kalino_judge::watch;
 use kalino_models::systemone::SystemOne;
 use kalino_planner::brief::{Failed, Planner};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::clock::{Bell, Clock, Queue, Real, Thread};
@@ -57,6 +58,9 @@ use crate::machine::{Core, CoreConfig, Streamed, OVER};
 use crate::terminal::{Quiet, View};
 
 pub const LIVE_SESSION: &str = "live";
+mod background;
+mod feedback;
+pub use background::SelectionRewrite;
 pub const HAND_REST: f64 = 0.5;      // seconds the user's pointer must have been still before an action goes out
 pub const HEARD_FOR: f64 = 3.0;      // seconds after a finished sentence, with no new words, the Mac stops hearing
 pub const WRITING_EVERY: f64 = 0.5;  // seconds at least between two showings of how far a long reply has come
@@ -195,6 +199,8 @@ pub trait Machine {
     /// Whether the planner's replies come in pieces, each told when it begins writing (Planner::in_pieces): the runtime
     /// says it from the start, and again with each plan and each model the user picks.
     fn set_pieces(&mut self, _pieces: bool) {}
+    fn speech_paused(&self)->bool{false}
+    fn judging(&self)->Option<String>{None}
     /// Records a deterministic short command that succeeded locally without invoking the planner.
     fn complete_fast_cmd(
         &mut self,
@@ -212,6 +218,8 @@ pub trait Machine {
 }
 
 impl Machine for Core {
+    fn speech_paused(&self)->bool{self.speech_paused}
+    fn judging(&self)->Option<String>{self.judging_id()}
     fn set_mcp(&mut self, client: Option<Arc<McpClient>>) { self.mcp = client; }
     fn answer(&mut self,t:Num,id:&str,yes:bool)->Vec<Effect>{self.inline_answer(t,id,yes)}
     fn handle(&mut self, ev: Event) -> Vec<Effect> {
@@ -336,16 +344,77 @@ fn no_pictures(text: &str) -> bool {
 
 // ------------------------------------------------------------------------------------------------------- the run
 
+/// Structured explainable receipt for Dynamic Island / client UI ("办到哪说到哪 / 为什么没动").
+/// Strictly redacted: contains only state, counts, timing, and reason codes — never raw text,
+/// audio bytes, or screenshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainableReceipt {
+    pub state: Option<ActionResultState>,
+    pub planner_calls: u32,
+    pub write_attempts: u32,
+    pub reason: String,
+    pub summary: String,
+    pub elapsed_ms: u64,
+    pub offline_local: bool,
+}
+
+impl ExplainableReceipt {
+    pub fn build(
+        state: ActionResultState,
+        planner_calls: u32,
+        write_attempts: u32,
+        reason: impl Into<String>,
+        elapsed_ms: u64,
+        offline_local: bool,
+    ) -> Self {
+        let reason = reason.into();
+        let prefix = if offline_local { "本地" } else { "规划" };
+        let summary = match state {
+            ActionResultState::Verified if write_attempts == 0 => {
+                format!("{prefix}完成 · 规划 {planner_calls} 次 · 按键 0 次")
+            }
+            ActionResultState::Verified => {
+                format!("{prefix}完成 · 规划 {planner_calls} 次 · 写入 {write_attempts} 次")
+            }
+            ActionResultState::AcceptedPending => {
+                format!("已请求 {write_attempts} 次 · 等待回报 · 没有重试")
+            }
+            ActionResultState::NotSent => {
+                format!("未执行 · 规划 {planner_calls} 次 · 写入 0 次")
+            }
+            ActionResultState::Failed => {
+                format!("执行失败 · 规划 {planner_calls} 次 · 写入 {write_attempts} 次")
+            }
+            ActionResultState::Unknown => {
+                format!("结果未确认 · 已请求 {write_attempts} 次 · 没有重试")
+            }
+        };
+        Self {
+            state: Some(state),
+            planner_calls,
+            write_attempts,
+            reason,
+            summary,
+            elapsed_ms,
+            offline_local,
+        }
+    }
+}
+
 /// One pass of observe, plan and act, timed for the report; an action run after the first of a look's reply (run as it
 /// was read) is a pass of its own, with no look or plan of its own (0).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pass {
+    pub state: Option<ActionResultState>,
     pub observe: f64,
     pub plan: f64,
     pub act: f64,
     pub kind: String,
     pub label: String,
     pub status: String,
+    pub planner_calls: u32,
+    pub write_attempts: u32,
+    pub reason: String,
 }
 
 /// A request the run was asked: when it was made, heard and done, from the start.
@@ -449,6 +518,7 @@ pub struct RunResult {
     pub acted_while_speaking: usize,
     pub hand: usize,
     pub requests: Vec<Request>,
+    pub receipt: ExplainableReceipt,
 }
 
 /// round(x, 3), as Python rounds.
@@ -484,6 +554,27 @@ impl RunResult {
         out.insert("status".into(), json!(self.status));
         out.insert("seconds".into(), json!(r2(self.seconds)));
         out.insert("actions".into(), json!(acted.len()));
+        if let Some(state)=acted.last().and_then(|step|step.state){out.insert("action_state".into(),json!(state));}
+        let total_planner_calls: u32 = self
+            .steps
+            .iter()
+            .map(|s| s.planner_calls)
+            .sum::<u32>()
+            .max(self.receipt.planner_calls);
+        let total_write_attempts: u32 = self
+            .steps
+            .iter()
+            .map(|s| s.write_attempts)
+            .sum::<u32>()
+            .max(self.receipt.write_attempts);
+        out.insert("planner_calls".into(), json!(total_planner_calls));
+        out.insert("write_attempts".into(), json!(total_write_attempts));
+        if !self.receipt.reason.is_empty() {
+            out.insert("reason".into(), json!(self.receipt.reason));
+        }
+        if self.receipt.state.is_some() || !self.receipt.summary.is_empty() {
+            out.insert("receipt".into(), json!(self.receipt));
+        }
         let first = self.requests.first().filter(|r| r.spoken);
         if let Some(end) = first.and_then(|r| r.speech_end) {
             let r = first.unwrap_or_else(|| unreachable!());
@@ -580,6 +671,10 @@ pub type Listen = Box<dyn FnOnce(Utterances) -> Result<(), String> + Send>;
 /// What a worker puts on the queue: an event for the core, or a spoken request begun (1) or ended (-1), which the
 /// main thread alone counts, in order with the events.
 pub enum Ev {
+    Mode(InteractionMode),
+    StopBackground,
+    StopBackgroundJob(u64),
+    BackgroundVoice,
     Answer(String,bool),
     Event(Event),
     /// one more action of a plan's reply, read whole as the reply comes (Setup.stream_acts)
@@ -672,6 +767,9 @@ struct PlannerUpdate {
 
 /// What the main thread and the workers share.
 pub struct Shared {
+    background: kalino_desktop::background_session::BackgroundSessionManager,
+    mode: Mutex<InteractionMode>,
+    initial_mode: InteractionMode,
     local: bool,
     cua: bool,
     mcp: Option<Arc<McpClient>>,
@@ -683,9 +781,16 @@ pub struct Shared {
     pub view: Arc<dyn View>,
     pub desktop: Arc<dyn Desktop>,
     planner: Mutex<Arc<dyn Planner>>,
+    background_planner: Mutex<(Option<Arc<dyn Planner>>, String)>,
+    background_reasoning: Mutex<Option<String>>,
     swap: Mutex<PlannerUpdate>,
     events: Queue<Ev>,
     gate: Mutex<GateState>,
+    commit_guard: Mutex<WriteCommitGuard>,
+    planner_calls: AtomicUsize,
+    write_attempts: AtomicUsize,
+    last_receipt: Mutex<ExplainableReceipt>,
+    timing_log: Mutex<Vec<Value>>,
     steps: Mutex<Vec<Pass>>,
     screen: Mutex<Option<Screen>>,
     /// the windows of the last look, front to back: where a click lands (the gate's lands_as_shown, held_from)
@@ -776,6 +881,7 @@ impl Shared {
     /// to end so, and the run's last line written.
     fn end(&self) {
         self.over.store(true, Ordering::SeqCst);
+        self.background.cancel_all();
         let shows = lock(&self.shows).clone();
         if let Some(shows) = shows {
             if lock(&self.core).asked {
@@ -810,12 +916,42 @@ impl Shared {
         }
     }
 
+    /// Records a strictly redacted timing/count entry (no raw text, audio, or image payloads).
+    fn record_timing(
+        &self,
+        who: &str,
+        kind: &str,
+        request_id: &str,
+        state: Option<ActionResultState>,
+        planner_calls: u32,
+        write_attempts: u32,
+        elapsed_ms: u64,
+        reason: &str,
+    ) {
+        let mut entry = Map::new();
+        entry.insert("t".into(), json!(r3(self.now())));
+        entry.insert("who".into(), json!(who));
+        entry.insert("kind".into(), json!(kind));
+        entry.insert("request_id".into(), json!(request_id));
+        if let Some(st) = state {
+            entry.insert("state".into(), json!(st));
+        }
+        entry.insert("planner_calls".into(), json!(planner_calls));
+        entry.insert("write_attempts".into(), json!(write_attempts));
+        entry.insert("elapsed_ms".into(), json!(elapsed_ms));
+        entry.insert("reason".into(), json!(reason));
+        lock(&self.timing_log).push(Value::Object(entry));
+    }
+
     /// A local control of the gate (Esc, the hand, Enter, a stop): applied here at once, its number for the core.
     fn control(&self, kind: &str) -> i64 {
         if matches!(kind, "cancel" | "stop" | "pause" | "halt") {
             kalino_desktop::local_tools::cancel_running();
         }
         let seq = lock(&self.gate).control(kind);
+        if matches!(kind, "cancel" | "stop" | "halt") {
+            self.background.cancel_all();
+        }
         lock(&self.controlled).push((self.clock.now(), kind.to_string()));
         seq
     }
@@ -871,6 +1007,27 @@ impl Shared {
 
     pub fn inbox(&self, e:&Value) {
         if self.is_over() {return}
+        match e["kind"].as_str() {
+            Some("bg_voice") => {
+                self.events.put(Ev::BackgroundVoice);
+                return;
+            }
+            Some("bg_jobs_stop") if e["all"] == true => {
+                self.events.put(Ev::StopBackground);
+                return;
+            }
+            Some("bg_jobs_stop") => {
+                if let Some(number) = e["number"].as_u64() { self.events.put(Ev::StopBackgroundJob(number)); }
+                return;
+            }
+            Some("interaction_mode") if self.initial_mode == InteractionMode::Command => {
+                if let Ok(mode) = serde_json::from_value(e["mode"].clone()) {
+                    self.events.put(Ev::Mode(mode));
+                }
+                return;
+            }
+            _ => {}
+        }
         match input_event(e) {
             Some(Input::Typed(text))=>{
                 let t=self.now();
@@ -957,6 +1114,7 @@ impl Shared {
 
     /// The user's words, typed, wherever they are shown.
     fn typed_words(&self, text: &str) {
+        self.desktop.feedback(json!({"speech":null}));
         *lock(&self.words_at) = self.now();
         self.log(Who::USER, &lx::typed_line(text), false, &[]);
         self.chat("user", text, "", "", "");
@@ -1279,7 +1437,7 @@ impl Shared {
                 *lock(&self.shown) = obs.windows.clone();
                 let front = if obs.frontmost.is_empty() { "no window" } else { &obs.frontmost };
                 self.log(Who::SCREEN, &format!("observe {rid}: front {front}, {} windows", obs.windows.len()), true,
-                         &[("image", json!(obs.image))]);
+                         &[("image", json!(if obs.image.starts_with("data:image/") {""} else {&obs.image}))]);
                 self.put(Observed { t: self.now().into(), request: rid, observation: Some(obs), error: String::new() });
             }
             Err(ex) => {
@@ -1313,8 +1471,19 @@ impl Shared {
                 }
             })));
         }
+        self.planner_calls.fetch_add(1, Ordering::SeqCst);
         let got = model(|| planner.plan(&req));
         let took = self.now() - t;
+        self.record_timing(
+            Who::MODEL,
+            "plan",
+            &req.request,
+            None,
+            1,
+            0,
+            (took * 1000.0).round() as u64,
+            if got.is_ok() { "planned" } else { "plan_error" },
+        );
         {
             let mut tel = lock(&self.telling);
             if tel.long.as_deref() == Some(req.request.as_str()) {
@@ -1328,6 +1497,7 @@ impl Shared {
         }
         if let Some(last) = lock(&self.steps).last_mut() {
             last.plan = took;
+            last.planner_calls = last.planner_calls.saturating_add(1);
         }
         let (decision, error, kind) = match got {
             Ok(d) => (Some(d), String::new(), String::new()),
@@ -1371,19 +1541,24 @@ impl Shared {
         let t = self.now();
         let (done, why, error) = match model(|| self.planner().check_done(&c)) {
             Ok((done, why)) => (done, why, String::new()),
-            Err(f) => (true, String::new(), format!("{}: {f}", f.kind())),
+            Err(f) => (false, String::new(), format!("{}: {f}", f.kind())),
         };
         let took = r3(self.now() - t);
         let mut check = Map::new();
         check.insert("request".into(), json!(c.request));
         check.insert("seconds".into(), json!(took));
         check.insert("done".into(), json!(done));
+        check.insert("state".into(), json!(if done { "verified" } else { "unknown" }));
         check.insert("why".into(), json!(why));
         if !error.is_empty() {
             check.insert("error".into(), json!(error));
         }
-        lock(&self.done_checks).push(Value::Object(check));
-        self.log(Who::JUDGE, &lx::done_check_line(&c.request, took, done, &why, &error), done && error.is_empty(), &[]);
+        let mut checks=lock(&self.done_checks);
+        if checks.iter().any(|v|v["request"]==c.request && v["error"]=="timeout"){return}
+        checks.push(Value::Object(check));
+        drop(checks);
+        self.log(Who::JUDGE, &lx::done_check_line(&c.request, took, done, &why, &error), done && error.is_empty(),
+            &[("state", json!(if done { "verified" } else { "unknown" }))]);
         self.put(DoneChecked { t: self.now().into(), request: c.request, done, why, error });
     }
 
@@ -1468,6 +1643,34 @@ impl Shared {
         // always an answer: without one the core waits for good
         let (status, reason, look) = caught(|| self.run_action(&a, on.as_ref(), after, more, next.as_ref()))
             .unwrap_or_else(|words| ("failed".into(), format!("{PANIC}: {words}"), None));
+        let evidence = match status.as_str() {
+            "failed" if reason.contains("verify state before retrying") => ActionResultState::Unknown,
+            "failed" => ActionResultState::Failed,
+            "refused" | "rejected" => ActionResultState::NotSent,
+            "done" if a.kind == "scroll" => {
+                let amount = a.args.get("amount").and_then(Value::as_i64).unwrap_or_default();
+                fast_cmd::scroll_state(amount < 0, amount.unsigned_abs().min(i32::MAX as u64) as i32, &reason)
+            }
+            "done" => ActionResultState::AcceptedPending,
+            _ => ActionResultState::Unknown,
+        };
+        lock(&self.commit_guard).record_outcome(&a, evidence);
+        let writes: u32 = if evidence == ActionResultState::NotSent { 0 } else { 1 };
+        if writes > 0 {
+            self.write_attempts.fetch_add(writes as usize, Ordering::SeqCst);
+        }
+        let elapsed_ms = ((self.now() - t).max(0.0) * 1000.0).round() as u64;
+        let step_reason = if status == "done" {
+            match evidence {
+                ActionResultState::Verified => "action_verified".to_string(),
+                ActionResultState::AcceptedPending => "action_accepted_pending".to_string(),
+                _ => "action_unknown".to_string(),
+            }
+        } else if reason.is_empty() {
+            status.clone()
+        } else {
+            reason.clone()
+        };
         if presses {
             *lock(&self.pressing) = self.now() + KEYS_ARRIVE;
         }
@@ -1480,12 +1683,36 @@ impl Shared {
             }
             if let Some(s) = steps.last_mut() {
                 (s.act, s.kind, s.label, s.status) = (self.now() - t, a.kind.clone(), a.label.clone(), status.clone());
+                s.state = Some(evidence);
+                s.write_attempts = writes;
+                s.reason = step_reason.clone();
             }
         }
+        let total_p = self.planner_calls.load(Ordering::SeqCst) as u32;
+        let receipt = ExplainableReceipt::build(
+            evidence,
+            total_p,
+            writes,
+            &step_reason,
+            elapsed_ms,
+            total_p == 0,
+        );
+        self.desktop.feedback(json!({"receipt":receipt}));
+        *lock(&self.last_receipt) = receipt;
+        self.record_timing(
+            Who::EXECUTOR,
+            &a.kind,
+            &a.action_id,
+            Some(evidence),
+            total_p,
+            writes,
+            elapsed_ms,
+            &step_reason,
+        );
         let why = if reason.is_empty() || kalino_base::protocol::LOCAL_TOOLS.contains(&a.kind.as_str()) {
             String::new()
         } else { format!(" ({reason})") };
-        self.log(Who::EXECUTOR, &format!("{} {status}{why}", a.action_id), status == "done", &[]);
+        self.log(Who::EXECUTOR, &format!("{} {status}{why}", a.action_id), status == "done", &[("state",json!(evidence))]);
         let returning = lock(&self.core).returning.clone();
         if (status == "done" || status == "failed") && a.kind != "wait" && a.action_id != returning {
             self.view.step(&lx::did_line(&a.kind, &a.target, &a.args, &a.label), status == "done");
@@ -1496,7 +1723,7 @@ impl Shared {
             lock(&self.steps).push(Pass::default());       // the next plan starts from this look
             let front = if look.frontmost.is_empty() { "no window" } else { &look.frontmost };
             self.log(Who::SCREEN, &format!("look first {}: front {front}, {} windows, screen not at rest yet", look.obs_id,
-                                           look.windows.len()), true, &[("image", json!(look.image))]);
+                                           look.windows.len()), true, &[("image", json!(if look.image.starts_with("data:image/") {""} else {&look.image}))]);
         }
         let looked = look.is_some();
         self.put(Executed { t: self.now().into(), action_id: a.action_id.clone(), status, reason, look });
@@ -1510,6 +1737,9 @@ impl Shared {
     /// Why the gate holds the action back now ("" when it may start); `started`: before a later step of a batch under
     /// way, which only for a click asks what is in front.
     fn admitted(&self, a: &Action, started: bool) -> String {
+        if !kalino_judge::gate::mode_allows(self.mode(), &a.kind) {
+            return "interaction_mode_read_only".into();
+        }
         if started && a.kind != "click" {
             return admit(&lock(&self.gate), a, self.now(), "", true, &[]).to_string();
         }
@@ -1597,14 +1827,38 @@ impl Shared {
         if !why.is_empty() {
             return ("rejected".into(), why, None);
         }
+        // Single Write Commit Point: claim this step at most once before any side effect can occur.
+        {
+            let focused = if after > 0 && a.kind != "click" {
+                String::new()
+            } else {
+                match desk(|| self.desktop.focused_id()) {
+                    Ok(f) => f,
+                    Err(ex) => return ("rejected".into(), format!("focus unknown: {}", ex.words), None),
+                }
+            };
+            let shown = lock(&self.shown).clone();
+            let gate = lock(&self.gate).clone();
+            if let Err(claim_err) = lock(&self.commit_guard).claim_write(
+                self.mode(),
+                &gate,
+                a,
+                self.now(),
+                &focused,
+                after > 0,
+                &shown,
+            ) {
+                return ("rejected".into(), claim_err.into(), None);
+            }
+        }
         let local = kalino_base::protocol::LOCAL_TOOLS;
         if step_parts(&a.kind,&a.args).iter().any(|(k,_)|local.contains(&k.as_str())) {
             if !self.local || !local.contains(&a.kind.as_str()) || (a.kind.starts_with("cua_") && !self.cua)
                 || (a.kind.starts_with("mcp_") && !self.mcp.as_ref().is_some_and(|c| c.available(&a.kind,&a.args))) {
                 return ("failed".into(),"Local tool unavailable or mixed batch; call one enabled tool at a time".into(),None);
             }
-            let step=Step{kind:a.kind.clone(),args:a.args.clone(),..Step::default()};
-            let why=refuse(&step,None,true,&[]);
+            let step=Step{kind:a.kind.clone(),args:a.args.clone(),label:a.label.clone(),..Step::default()};
+            let why=refuse(&step,None,true,kalino_judge::safety::DEFAULT_ASKS);
             if !why.is_empty() && a.yes!=why && !self.mcp.as_ref().is_some_and(|client| client.preapproved(&step)) {
                 return ("refused".into(),why,None);
             }
@@ -1621,11 +1875,33 @@ impl Shared {
             self.in_flight_external.fetch_add(1, Ordering::SeqCst);
             let _external_guard = InFlightGuard(&self.in_flight_external);
             let args=Value::Object(step.args);
-            let result=if a.kind.starts_with("cua_") {kalino_desktop::cua::execute(&a.kind,&args)}
-                else if a.kind.starts_with("mcp_") {self.mcp.as_ref().expect("checked enabled").execute(&a.kind,&args)}
-                else {kalino_desktop::local_tools::execute(&a.kind,&args)};
+            if a.kind == "cua_act" {
+                // Background targets may intentionally differ from the foreground. The
+                // foreground observed at planning time must still be the same.
+                if !a.window.is_empty() && !matches!(self.desktop.focused_id(),Ok(id) if id==a.window) {
+                    return ("rejected".into(),"stale_target: foreground changed".into(),None);
+                }
+                if let Err(e)=kalino_desktop::cua::validate_target_window(args["pid"].as_u64().unwrap_or_default(),
+                    args["window_id"].as_u64().unwrap_or_default(),args["steps"].as_array().map_or(&[][..],Vec::as_slice),None) {
+                    return ("rejected".into(),e,None);
+                }
+            }
+            let result = if a.kind.starts_with("cua_") {
+                match kalino_desktop::cua::execute_at_with_state(&a.kind, &args, Some(&a.window)) {
+                    Ok(s) => Ok(s),
+                    Err(err) => {
+                        lock(&self.commit_guard).record_outcome(a, err.state);
+                        Err(err.message)
+                    }
+                }
+            } else if a.kind.starts_with("mcp_") {
+                self.mcp.as_ref().expect("checked enabled").execute(&a.kind, &args)
+            } else {
+                kalino_desktop::local_tools::execute(&a.kind, &args)
+            };
             return match result {
                 Ok(s)=>("done".into(),s,None),
+                Err(s) if s.starts_with("stale_target:")=>("rejected".into(),s,None),
                 Err(s)=>("failed".into(),s,None),
             };
         }
@@ -2534,6 +2810,7 @@ pub fn honest_stop_show(mut show: Show, external_in_flight: bool) -> Show {
 }
 
 pub struct Setup {
+    pub mode: kalino_base::protocol::InteractionMode,
     pub local: bool,
     pub cua: bool,
     pub mcp: bool,
@@ -2570,7 +2847,7 @@ pub struct Setup {
 /// A run with no look, nothing typed, no watcher, no reading ahead, shown nowhere, on the machine's clock.
 impl Default for Setup {
     fn default() -> Setup {
-        Setup { look: false, enter: false, view: Arc::new(Quiet), watcher: None, prefill: false, clock: Arc::new(Real),
+        Setup { mode: Default::default(), look: false, enter: false, view: Arc::new(Quiet), watcher: None, prefill: false, clock: Arc::new(Real),
                 local:false,cua:false,mcp:false,mcp_client:None, preferences:kalino_planner::hosted::InferencePreferences{reasoning:"low".into(),fast:false},
                 mark: String::new(), hold_by_ear: None, stream_acts: false, blind: false,
                 fast_cmd: Some(Arc::new(NativeFastCmdExecutor)) }
@@ -2594,6 +2871,13 @@ struct Unhear {
 
 /// The run: the core on the main thread, the workers on theirs.
 pub struct Live {
+    jobs: Vec<background::PendingJob>,
+    job_number: u64,
+    background_voice: Option<f64>,
+    feedback: feedback::Feedback,
+    context: kalino_base::memory::SessionContext,
+    scroll_scope: Option<fast_cmd::ScrollScope>,
+    current_scroll_container: String,
     preferences: kalino_planner::hosted::InferencePreferences,
     pub s: Arc<Shared>,
     core: Box<dyn Machine>,
@@ -2612,6 +2896,20 @@ pub struct Live {
 }
 
 impl Live {
+    pub fn set_initial_ui_mode(&mut self, mode: InteractionMode) {
+        if self.s.initial_mode == InteractionMode::Command && lock(&self.s.core).session {
+            *lock(&self.s.mode) = mode;
+        }
+    }
+
+    fn change_mode(&mut self, mode: InteractionMode) {
+        if self.s.mode() == mode || self.s.initial_mode != InteractionMode::Command || !lock(&self.s.core).session { return; }
+        let seq = self.s.control("stop");
+        self.deliver(Event::Control(Control { t:self.now().into(), kind:"stop".into(), seq }));
+        *lock(&self.s.mode) = mode;
+        self.s.desktop.feedback(json!({"guide":null,"receipt":{"clear":true}}));
+    }
+
     pub fn new(desktop: Arc<dyn Desktop>, planner: Arc<dyn Planner>, mut core: Box<dyn Machine>, trace: &Path,
                setup: Setup) -> std::io::Result<Live> {
         let file = OpenOptions::new().create(true).append(true).open(trace)?;
@@ -2630,6 +2928,8 @@ impl Live {
         };
         let clock = setup.clock;
         let s = Arc::new(Shared {
+            mode: Mutex::new(setup.mode),
+            initial_mode: setup.mode,
             local:setup.local,cua:setup.cua,mcp,
             in_flight_external: AtomicUsize::new(0),
             t0: clock.now(),
@@ -2638,9 +2938,17 @@ impl Live {
             view: setup.view,
             desktop,
             planner: Mutex::new(planner.clone()),
+            background_planner: Mutex::default(),
+            background_reasoning: Mutex::default(),
+            background: Default::default(),
             swap: Mutex::default(),
             events: Queue::new(clock.clone()),
             gate: Mutex::new(GateState::default()),
+            commit_guard: Mutex::new(WriteCommitGuard::new()),
+            planner_calls: AtomicUsize::new(0),
+            write_attempts: AtomicUsize::new(0),
+            last_receipt: Mutex::default(),
+            timing_log: Mutex::default(),
             steps: Mutex::default(),
             screen: Mutex::default(),
             shown: Mutex::default(),
@@ -2686,10 +2994,10 @@ impl Live {
             clock: clock.clone(),
         });
         let wall = clock.wall();
-        Ok(Live { preferences:setup.preferences, s, core, timers: BinaryHeap::new(), n: 0, pending: Arc::default(), talking: 0,
+        Ok(Live { jobs: Vec::new(), job_number: 0, background_voice: None, feedback: Default::default(), preferences:setup.preferences, s, core, timers: BinaryHeap::new(), n: 0, pending: Arc::default(), talking: 0,
                   doing: (String::new(), 0.0), planners: vec![planner], says: Vec::new(), wall,
-                  prefill: setup.prefill, hold_by_ear: setup.hold_by_ear, resting: false,
-                  fast_cmd: setup.fast_cmd })
+                  prefill: setup.prefill && setup.mode != kalino_base::protocol::InteractionMode::Dictation, hold_by_ear: setup.hold_by_ear, resting: false,
+                  context: Default::default(), scroll_scope: None, current_scroll_container: String::new(), fast_cmd: setup.fast_cmd })
     }
 
     pub fn now(&self) -> f64 {
@@ -2790,9 +3098,16 @@ impl Live {
         }
         drop(ending);
         let status = self.s.status();
-        RunResult { status, seconds: self.now(), steps: lock(&self.s.steps).clone(), says: self.says.clone(),
-                    acted_while_speaking: self.s.early.load(Ordering::SeqCst), hand: self.s.hand.load(Ordering::SeqCst),
-                    requests: lock(&self.s.requests).clone() }
+        RunResult {
+            status,
+            seconds: self.now(),
+            steps: lock(&self.s.steps).clone(),
+            says: self.says.clone(),
+            acted_while_speaking: self.s.early.load(Ordering::SeqCst),
+            hand: self.s.hand.load(Ordering::SeqCst),
+            requests: lock(&self.s.requests).clone(),
+            receipt: lock(&self.s.last_receipt).clone(),
+        }
     }
 
     /// What the run still waits for: requests and actions sent out and not answered.
@@ -2807,7 +3122,7 @@ impl Live {
         let (status, session) = { let c = lock(&self.s.core); (c.status.clone(), c.session) };
         let typing = self.s.typing.load(Ordering::SeqCst);
         let said = self.s.listening.load(Ordering::SeqCst) || (typing || self.s.local) && (session || !OVER.contains(&status.as_str()));
-        let busy = !lock(&self.pending).is_empty() || self.talking != 0 || more || !self.s.events.is_empty();
+        let busy = !self.jobs.is_empty() || !lock(&self.pending).is_empty() || self.talking != 0 || more || !self.s.events.is_empty();
         let asked = !lock(&self.s.requests).is_empty();
         if mic && !said && (!asked || !busy && WAITING.contains(&status.as_str())) {
             return false;
@@ -2817,6 +3132,7 @@ impl Live {
 
     /// Done with the run: its trace is closed (a worker still under way writes no more lines to it).
     pub fn close(&self) {
+        self.s.background.cancel_all();
         *lock(&self.s.trace) = None;
         if let Some(client) = &self.s.mcp { client.close(); }
     }
@@ -2880,8 +3196,50 @@ impl Live {
 
     pub fn stop(&mut self) {
         let seq = self.s.control("cancel");                   // the executor side shuts at once
+        self.scroll_scope = None;
+        self.context.last_scroll = None;
+        self.context.numbered_targets.clear();
         self.deliver(Event::Control(Control { t: self.now().into(), kind: "cancel".into(), seq }));
         lock(&self.pending).clear();
+    }
+
+    /// Returns the most recent structured explainable receipt for Dynamic Island / client UI.
+    pub fn last_receipt(&self) -> ExplainableReceipt {
+        lock(&self.s.last_receipt).clone()
+    }
+
+    /// Returns the strictly redacted timing & counter log (never includes text, audio, or images).
+    pub fn redacted_timing_log(&self) -> Vec<Value> {
+        lock(&self.s.timing_log).clone()
+    }
+
+    /// Total write attempts dispatched through this runtime.
+    pub fn write_attempts(&self) -> usize {
+        self.s.write_attempts.load(Ordering::SeqCst)
+    }
+
+    /// Total planner invocations issued by this runtime.
+    pub fn planner_calls(&self) -> usize {
+        self.s.planner_calls.load(Ordering::SeqCst)
+    }
+
+    /// Updates the currently focused scroll container identity; changing container invalidates
+    /// any pending "再滚一点" continuation scope.
+    pub fn set_scroll_container(&mut self, container: impl Into<String>) {
+        let next = container.into();
+        if self
+            .scroll_scope
+            .as_ref()
+            .is_some_and(|s| !s.container_id.is_empty() && s.container_id != next)
+        {
+            self.scroll_scope = None;
+            self.context.last_scroll = None;
+        }
+        self.current_scroll_container = next;
+    }
+
+    pub fn scroll_scope(&self) -> Option<&fast_cmd::ScrollScope> {
+        self.scroll_scope.as_ref()
     }
 
     fn tick(&mut self) {
@@ -2890,6 +3248,13 @@ impl Live {
             wait = wait.min((due.at - self.now()).max(0.0));
         }
         match self.s.events.take(wait) {
+            Some(Ev::BackgroundVoice) => self.begin_background_voice(),
+            Some(Ev::StopBackground) => self.stop_jobs(),
+            Some(Ev::StopBackgroundJob(number)) => {
+                let reply = self.stop_one_job(number);
+                self.background_reply(reply);
+            }
+            Some(Ev::Mode(mode)) => self.change_mode(mode),
             Some(Ev::Answer(id,yes))=>{
                 let effects=self.core.answer(self.now().into(),&id,yes);
                 *lock(&self.s.core)=self.core.state();
@@ -2911,7 +3276,8 @@ impl Live {
                 self.deliver(ev);
                 self.answered(&answers);
                 match answers {
-                    Event::Speech(w) if self.prefill && w.lull && !w.r#final && !kalino_voice::words::filler(&w.text) => self.read_ahead(&w.text),
+                    Event::Speech(w) if self.prefill && self.s.mode() != InteractionMode::Dictation &&
+                        self.background_voice.is_none() && !background::reserved(&w.text) && w.lull && !w.r#final && !kalino_voice::words::filler(&w.text) => self.read_ahead(&w.text),
                     Event::Began(b) => self.s.show_begun(&b.request),
                     _ => {}
                 }
@@ -2922,6 +3288,8 @@ impl Live {
             let Some(Reverse(due)) = self.timers.pop() else { break };
             self.deliver(Event::Timer(Timer { t: self.now().into(), timer: due.name }));
         }
+        self.poll_background();
+        self.update_feedback();
         self.show_standing();
     }
 
@@ -2978,9 +3346,10 @@ impl Live {
     }
 
     /// Attempts to handle a complete typed or final-speech utterance via the deterministic short-command
-    /// branch. Returns `true` when executed and verified (skipping the planner completely), or `false`
+    /// branch. Returns `true` when handled locally (including pending or unknown), or `false`
     /// to fall through seamlessly to the normal core + planner pipeline.
     fn try_fast_cmd(&mut self, ev: &Event) -> bool {
+        if self.s.mode()!=InteractionMode::Command {return false}
         let Some(executor) = self.fast_cmd.as_ref() else {
             return false;
         };
@@ -2995,34 +3364,137 @@ impl Live {
         if !self.can_try_fast_cmd(text, !typed) {
             return false;
         }
-        let Some(cmd) = fast_cmd::parse(text) else {
+        if let Some(index)=fast_cmd::numbered(text,self.context.numbered_targets.len()){
+            let token=self.context.numbered_targets[index].clone();
+            self.context.numbered_targets.clear();
+            let Some(target)=kalino_desktop::cua::resolve_target(&token) else{
+                self.s.log(Who::EXECUTOR,"stale_target: expired candidates",false,&[]);
+                return true
+            };
+            let mut a=self.local_action("cua_act",target.window_id.to_string());
+            a.args=json!({"pid":target.pid,"window_id":target.window_id,"steps":[{"op":"click","element_token":token}]}).as_object().unwrap().clone();
+            let (status,detail,_)=self.s.run_action(&a,None,0,false,None);
+            self.s.log(Who::EXECUTOR,&status,false,&[("detail",json!(detail))]);
+            let reply=if status=="done"{"已发送点击请求"}else{"未点击，请重新检查目标或确认高危操作"};
+            self.local_reply(t,text,typed,&a,&detail,reply);
+            return true
+        }
+        let current_win = self.s.desktop.focused_id().unwrap_or_default();
+        if self
+            .scroll_scope
+            .as_ref()
+            .is_some_and(|s| !s.window_id.is_empty() && s.window_id != current_win)
+        {
+            self.scroll_scope = None;
+            self.context.last_scroll = None;
+        }
+        let Some(cmd) = fast_cmd::continuation_in_scope(
+            text,
+            self.scroll_scope.as_ref(),
+            t.f(),
+            &current_win,
+            &self.current_scroll_container,
+        )
+        .or_else(|| fast_cmd::parse(text)) else {
             return false;
         };
-        match executor.execute(cmd, self.s.desktop.as_ref()) {
-            FastCmdOutcome::Done { kind, args, label, detail, reply, elapsed_ms } => {
+        if matches!(cmd, fast_cmd::FastCmd::Open(_)) && !self.s.local {
+            return false;
+        }
+        {
+            let gate = lock(&self.s.gate);
+            if gate.revoked || gate.cancelled || (gate.paused && (typed || !self.core.speech_paused())) {
+                return false;
+            }
+        }
+        match executor.execute(cmd.clone(), self.s.desktop.as_ref()) {
+            FastCmdOutcome::Done {
+                state,
+                kind,
+                args,
+                label,
+                detail,
+                reply,
+                elapsed_ms,
+                writes,
+                reason,
+            } => {
+                if let fast_cmd::FastCmd::Scroll { down, .. } = cmd {
+                    if state == ActionResultState::Verified
+                        || (detail != "delivery unknown" && state == ActionResultState::Unknown)
+                    {
+                        let container_id = {
+                            let parsed = fast_cmd::parse_scroll_container(&detail);
+                            if !parsed.is_empty() {
+                                self.current_scroll_container = parsed.clone();
+                                parsed
+                            } else {
+                                self.current_scroll_container.clone()
+                            }
+                        };
+                        self.context.last_scroll = Some((down, t.f()));
+                        self.scroll_scope = Some(fast_cmd::ScrollScope {
+                            down,
+                            at: t.f(),
+                            window_id: current_win,
+                            container_id,
+                        });
+                    }
+                }
+                if writes > 0 {
+                    self.s.write_attempts.fetch_add(writes as usize, Ordering::SeqCst);
+                }
+                let receipt =
+                    ExplainableReceipt::build(state, 0, writes, &reason, elapsed_ms, true);
+                self.s.desktop.feedback(json!({"receipt":receipt}));
+                *lock(&self.s.last_receipt) = receipt.clone();
+                let detail = format!("state={} {detail}", json!(state).as_str().unwrap());
                 lock(&self.s.steps).push(Pass {
+                    state: Some(state),
                     observe: 0.0,
                     plan: 0.0,
                     act: elapsed_ms as f64 / 1000.0,
                     kind: kind.clone(),
                     label: label.clone(),
-                    status: "done".into(),
+                    status: match state {
+                        ActionResultState::Failed => "failed",
+                        ActionResultState::NotSent => "rejected",
+                        _ => "done",
+                    }
+                    .into(),
+                    planner_calls: 0,
+                    write_attempts: writes,
+                    reason: reason.clone(),
                 });
+                self.s.record_timing(
+                    Who::EXECUTOR,
+                    &kind,
+                    "fast_cmd",
+                    Some(state),
+                    0,
+                    writes,
+                    elapsed_ms,
+                    &reason,
+                );
                 self.s.log(
                     Who::EXECUTOR,
-                    &format!("fast_cmd {kind} done in {elapsed_ms}ms ({detail})"),
+                    &format!("fast_cmd {kind} in {elapsed_ms}ms ({detail})"),
                     false,
                     &[
                         ("fast_cmd", json!(true)),
+                        ("state", json!(state)),
                         ("kind", json!(kind)),
                         ("elapsed_ms", json!(elapsed_ms)),
+                        ("planner_calls", json!(0)),
+                        ("write_attempts", json!(writes)),
+                        ("reason", json!(reason)),
                     ],
                 );
                 self.s.chat("assistant", &label, "", &detail, "");
-                self.s.view.step(&label, true);
-                let effects = self.core.complete_fast_cmd(
-                    t, text, typed, &kind, args, &label, &detail, &reply,
-                );
+                self.s.view.step(&label, state == ActionResultState::Verified);
+                let effects =
+                    self.core
+                        .complete_fast_cmd(t, text, typed, &kind, args, &label, &detail, &reply);
                 *lock(&self.s.core) = self.core.state();
                 for e in effects {
                     self.effect(e);
@@ -3030,13 +3502,28 @@ impl Live {
                 true
             }
             FastCmdOutcome::Fallback { reason } => {
+                // Single Write Commit Point invariant: only explicit NotSent may fall back.
+                debug_assert!(may_retry_or_fallback(ActionResultState::NotSent));
+                self.s.record_timing(
+                    Who::CORE,
+                    cmd.kind_name(),
+                    "fast_cmd_fallback",
+                    Some(ActionResultState::NotSent),
+                    0,
+                    0,
+                    0,
+                    &reason,
+                );
                 self.s.log(
                     Who::CORE,
                     &format!("fast_cmd {} fallback ({reason}); delegating to planner", cmd.kind_name()),
                     true,
                     &[
                         ("fast_cmd", json!(false)),
+                        ("state", json!(ActionResultState::NotSent)),
                         ("kind", json!(cmd.kind_name())),
+                        ("planner_calls", json!(0)),
+                        ("write_attempts", json!(0)),
                         ("reason", json!(reason)),
                     ],
                 );
@@ -3045,7 +3532,186 @@ impl Live {
         }
     }
 
+    /// Publish exactly the ordered driver tokens displayed by the numbered overlay.
+    pub fn set_numbered_targets(&mut self,tokens:Vec<String>){
+        self.context.numbered_targets=tokens;
+    }
+
+    fn local_action(&self,kind:&str,window:String)->Action{
+        let gate=lock(&self.s.gate);
+        Action{session:gate.session.clone(),lease:gate.lease,version:gate.version,
+            expires_at:(self.now()+1.).into(),kind:kind.into(),window,..Default::default()}
+    }
+
+    fn local_reply(&mut self,t:Num,text:&str,typed:bool,a:&Action,detail:&str,reply:&str){
+        let effects=self.core.complete_fast_cmd(t,text,typed,&a.kind,a.args.clone(),&a.label,detail,reply);
+        *lock(&self.s.core)=self.core.state();
+        for e in effects{self.effect(e)}
+    }
+
+    /// Explicit replacement text, never interpreted as instructions. Native typing
+    /// replaces the current selection. The caller must retain the selection's window.
+    pub fn edit_selection(&self, window: &str, replacement: &str) -> Result<(), String> {
+        self.edit_selection_checked(window, 0, 0, replacement).map(|_| ())
+    }
+
+    /// Revision- and focus-verified replacement write for dictation / delayed rewrite results.
+    /// Guarantees zero writes when focus changed or the user edited the selection meanwhile.
+    pub fn edit_selection_checked(
+        &self,
+        expected_window: &str,
+        expected_revision: u64,
+        current_revision: u64,
+        replacement: &str,
+    ) -> Result<ActionResultState, String> {
+        self.commit_selection(expected_window, expected_revision, current_revision, replacement, || true)
+    }
+
+    fn commit_selection(&self, expected_window: &str, expected_revision: u64, current_revision: u64,
+                        replacement: &str, still_current: impl FnOnce() -> bool) -> Result<ActionResultState, String> {
+        if self.s.mode() != InteractionMode::Dictation
+            || expected_window.is_empty()
+            || replacement.is_empty()
+        {
+            return Err("invalid dictation target".into());
+        }
+        if current_revision != expected_revision {
+            let receipt = ExplainableReceipt::build(
+                ActionResultState::NotSent,
+                0,
+                0,
+                "stale_selection_revision",
+                0,
+                true,
+            );
+            *lock(&self.s.last_receipt) = receipt;
+            self.s.record_timing(
+                Who::EXECUTOR,
+                "type",
+                "dictation_rewrite",
+                Some(ActionResultState::NotSent),
+                0,
+                0,
+                0,
+                "stale_selection_revision",
+            );
+            return Err("stale_revision: user edited selection meanwhile".into());
+        }
+        let mut a = self.local_action("type", expected_window.into());
+        a.args.insert("text".into(), json!(replacement));
+        let why = self.s.admitted(&a, false);
+        if !why.is_empty() {
+            let receipt =
+                ExplainableReceipt::build(ActionResultState::NotSent, 0, 0, &why, 0, true);
+            *lock(&self.s.last_receipt) = receipt;
+            self.s.record_timing(
+                Who::EXECUTOR,
+                "type",
+                "dictation_rewrite",
+                Some(ActionResultState::NotSent),
+                0,
+                0,
+                0,
+                &why,
+            );
+            return Err(why);
+        }
+        if !still_current() { return Err("stale_revision".into()); }
+        self.s.write_attempts.fetch_add(1, Ordering::SeqCst);
+        let (status, why) = self.s.desktop.execute(&a, false).map_err(|e| e.to_string())?;
+        if status == "done" {
+            let receipt = ExplainableReceipt::build(
+                ActionResultState::Verified,
+                0,
+                1,
+                "dictation_verified",
+                0,
+                true,
+            );
+            *lock(&self.s.last_receipt) = receipt;
+            self.s.record_timing(
+                Who::EXECUTOR,
+                "type",
+                "dictation_write",
+                Some(ActionResultState::Verified),
+                0,
+                1,
+                0,
+                "dictation_verified",
+            );
+            Ok(ActionResultState::Verified)
+        } else {
+            Err(format!("{status}: {why}"))
+        }
+    }
+
     pub fn deliver(&mut self, ev: Event) {
+        self.feedback.input(&ev, &self.s);
+        if matches!(&ev, Event::Control(c) if matches!(c.kind.as_str(), "cancel" | "stop" | "halt")) {
+            self.stop_jobs();
+        }
+        if let Event::FocusChanged(_) = &ev {
+            self.scroll_scope = None;
+            self.context.last_scroll = None;
+            self.context.numbered_targets.clear();
+        }
+        if let Event::Control(c) = &ev {
+            if matches!(c.kind.as_str(), "cancel" | "stop" | "pause" | "halt") {
+                self.scroll_scope = None;
+                self.context.last_scroll = None;
+                self.context.numbered_targets.clear();
+            }
+        }
+        if let Event::Timer(timer) = &ev {
+            if let Some(id) = timer
+                .timer
+                .strip_prefix("judge:")
+                .filter(|id| self.core.judging().as_deref() == Some(*id))
+            {
+                lock(&self.s.done_checks).push(json!({"request":id,"state":"unknown","done":false,"error":"timeout"}));
+                self.s
+                    .log(Who::JUDGE, "check_done timeout", false, &[("state", json!("unknown"))]);
+            }
+        }
+        if self.s.mode() != InteractionMode::Dictation && self.try_background(&ev) {
+            return;
+        }
+        if self.s.mode() == InteractionMode::Dictation {
+            let input = match &ev {
+                Event::Typed(e) => Some((e.t, &e.text, true)),
+                Event::Speech(e) if e.r#final => Some((e.t, &e.text, false)),
+                Event::Speech(_) => return,
+                _ => None,
+            };
+            if let Some((t, text, typed)) = input {
+                if text.is_empty() {
+                    return;
+                }
+                let window = self.s.desktop.focused_id().unwrap_or_default();
+                let result = self.edit_selection(&window, text);
+                let (state_enum, state, reply) = if result.is_ok() {
+                    (ActionResultState::Verified, "verified", "")
+                } else {
+                    (
+                        ActionResultState::NotSent,
+                        "not_sent",
+                        "听写未确认，请检查输入焦点",
+                    )
+                };
+                self.s.log(
+                    Who::EXECUTOR,
+                    "dictation",
+                    false,
+                    &[
+                        ("state", json!(state_enum)),
+                        ("planner_calls", json!(0)),
+                        ("write_attempts", json!(if result.is_ok() { 1 } else { 0 })),
+                    ],
+                );
+                self.local_reply(t, "[听写]", typed, &self.local_action("type", window), state, reply);
+                return;
+            }
+        }
         if let (Some(hold), Event::Speech(_)) = (self.hold_by_ear, &ev) {
             let always = self.s.always.load(Ordering::SeqCst);
             self.core.set_hold(if always { hold } else { 0.0 });
@@ -3094,7 +3760,12 @@ impl Live {
                 lock(&self.pending).insert(o.request.clone(), now);
                 self.s.work(format!("observe {}", o.request), Some(o.request.clone()), move |s| s.observe(o.request));
             }
-            Effect::Plan(p) => {
+            Effect::Plan(mut p) => {
+                if self.s.mode()==InteractionMode::Guide {
+                    if let Some(words)=p.transcript.last_mut(){
+                        words.text=format!("只读教学模式。请根据当前界面说明操作步骤，不要执行任何操作。用户问题：{}",words.text);
+                    }
+                }
                 if self.s.serves("show") {self.s.show(thinking(&self.preferences,p.history.len()+1));}
                 self.core.set_pieces(self.s.planner().in_pieces());    // as its last reply came (a client may stop streaming)
                 lock(&self.pending).insert(p.request.clone(), now);
@@ -3162,6 +3833,7 @@ impl Live {
                             move |s| s.execute(a, on, after, more, next));
             }
             Effect::Show(show) => {
+                self.feedback.show(&show, &self.s);
                 let show = honest_stop_show(show, self.s.in_flight_external.load(Ordering::SeqCst) > 0);
                 if show.ask.is_none() && (!show.label.is_empty() || !show.candidates.is_empty()) {
                     self.s.log(Who::OVERLAY, &format!("{}: {}", show.status, show.label), true, &[]);
@@ -3174,6 +3846,7 @@ impl Live {
                 }
             }
             Effect::Say(say) => {
+                self.feedback.answer(&say.text, &self.s);
                 self.says.push(say.text.clone());
                 if !say.text.is_empty() && self.s.serves("chat") {
                     self.s.desktop.reply("assistant", &say.text);

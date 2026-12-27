@@ -655,6 +655,7 @@ dependencies = [
 name = "kalino-base"
 version = "1.0.1"
 dependencies = [
+ "base64 0.22.1",
  "fancy-regex",
  "image-webp",
  "kalino-agent-core",

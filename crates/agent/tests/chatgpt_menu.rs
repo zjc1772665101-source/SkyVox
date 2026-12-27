@@ -15,10 +15,10 @@ fn chatgpt_controls_post_only_the_selected_setting() {
         assert!(posted.iter().any(|(_, e)| e["kind"] == kind));
     }
     let levels = menu.iter().find_map(|e| match e {
-        Entry::Sub { entries, .. } if events(entries).len() == 4 => Some(events(entries)),
+        Entry::Sub { entries, .. } if events(entries).len() == 7 => Some(events(entries)),
         _ => None,
     }).unwrap();
-    for ((checked, e), level) in levels.iter().zip(["off", "low", "medium", "xhigh"]) {
+    for ((checked, e), level) in levels.iter().zip(["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
         assert_eq!(*checked, level == "medium");
         assert_eq!(e["set"], json!({"reasoning":level}));
     }

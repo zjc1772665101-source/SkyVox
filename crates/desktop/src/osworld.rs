@@ -225,7 +225,7 @@ impl Default for Options {
 pub struct OSWorldDesktop {
     server: Link,
     agent: Option<Link>,
-    shots: PathBuf,
+    shots: Option<PathBuf>,
     after: Duration,
     timeout: Duration,
     settle: bool,
@@ -239,11 +239,18 @@ pub struct OSWorldDesktop {
 
 impl OSWorldDesktop {
     pub fn new(url: &str, shots: &Path, o: Options) -> std::io::Result<OSWorldDesktop> {
-        std::fs::create_dir_all(shots)?;
+        Self::with_privacy(url,shots,false,o)
+    }
+
+    pub fn with_privacy(url:&str,shots:&Path,private:bool,o:Options)->std::io::Result<OSWorldDesktop> {
+        let shots = if private || crate::agent::no_shots() { None } else {
+            std::fs::create_dir_all(shots)?;
+            Some(shots.to_owned())
+        };
         let agent = o.agent.trim_end_matches('/');
         let has = !agent.is_empty();
         Ok(OSWorldDesktop { server: Link::new(url.trim_end_matches('/'), 80, "", o.timeout),
-                            agent: has.then(|| Link::new(agent, 80, &o.agent_token, o.timeout)), shots: shots.into(),
+                            agent: has.then(|| Link::new(agent, 80, &o.agent_token, o.timeout)), shots,
                             after: o.after, timeout: o.timeout, settle: o.settle && has, jpeg: o.jpeg && has,
                             width: if has { o.width } else { 0 }, waits: Notes::default(), rests: Notes::default(),
                             lookups: Mutex::new(Vec::new()) })
@@ -299,8 +306,7 @@ impl OSWorldDesktop {
     #[allow(clippy::too_many_arguments)]
     fn observation(&self, obs_id: &str, t: f64, picture: Vec<u8>, focused: String, mut windows: Vec<Window>, clock: &str,
                    tz: &str, screen: Option<&Value>) -> Result<Observation, Trouble> {
-        let path = self.shots.join(format!("{obs_id}{}", if picture.starts_with(&[0xFF, 0xD8]) { ".jpg" } else { ".png" }));
-        std::fs::write(&path, &picture)?;
+        let image = kalino_base::frames::observation_image(self.shots.as_deref(),obs_id,&picture)?;
         let (w, h) = match screen.filter(|s| py::truthy(s)).and_then(Value::as_array) {
             Some(s) if s.len() == 2 => (float_of(&s[0])?, float_of(&s[1])?),
             _ => {
@@ -314,7 +320,7 @@ impl OSWorldDesktop {
                          frontmost: front, focused, windows, elements: vec![],
                          screen: Screen { width: Num::Float(w), height: Num::Float(h), scale: Num::Float(1.0),
                                           origin: "top-left".into() },
-                         image: path.display().to_string() })
+                         image })
     }
 
     fn agent_run(&self, code: &str, how: Json) -> Result<Outcome, Trouble> {

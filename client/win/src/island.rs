@@ -5,6 +5,7 @@
 pub mod approval;
 pub mod ascii;
 pub mod hub;
+pub mod ocean;
 pub mod physics;
 pub mod spring;
 pub mod tokens;
@@ -888,11 +889,18 @@ impl StageGeometry {
         visible: bool,
         ctrl_pass_through: bool,
     ) -> bool {
+        self.contains_screen_pixel_for_skin(px, py, scale, visible, ctrl_pass_through, crate::settings::UiSkin::Ascii)
+    }
+
+    pub fn contains_screen_pixel_for_skin(
+        &self, px: i32, py: i32, scale: f64, visible: bool, ctrl_pass_through: bool,
+        skin: crate::settings::UiSkin,
+    ) -> bool {
         if !visible || ctrl_pass_through || scale <= 0.0 {
             return false;
         }
         let (l, t, r, b) = self.capsule_pixel_rect(scale);
-        capsule_contains((px-l) as f64, (py-t) as f64, (r-l) as f64, (b-t) as f64, scale)
+        capsule_contains_for_skin((px-l) as f64, (py-t) as f64, (r-l) as f64, (b-t) as f64, scale, skin)
     }
 
     /// True when screen pixel point `(px, py)` is within `DORMANT_WAKE_MARGIN` dp of the capsule.
@@ -930,6 +938,28 @@ pub fn capsule_contains(x: f64, y: f64, w: f64, h: f64, scale: f64) -> bool {
     let dx = (radius - x.min(w - x)).max(0.0);
     let dy = (radius - y.min(h - y)).max(0.0);
     dx * dx + dy * dy <= radius * radius
+}
+
+/// Match the painted superellipse, excluding the transparent stage and outer shadow.
+pub fn capsule_contains_for_skin(
+    x: f64, y: f64, w: f64, h: f64, scale: f64, skin: crate::settings::UiSkin,
+) -> bool {
+    if skin == crate::settings::UiSkin::Ascii {
+        return capsule_contains(x, y, w, h, scale);
+    }
+    if x < 0.0 || y < 0.0 || x >= w || y >= h || scale <= 0.0 {
+        return false;
+    }
+    let limit = w.min(h) * 0.5 / scale;
+    let radius = tokens::glass::capsule_radius(h / scale).min(limit);
+    let r = radius * scale;
+    let dx = r - x.min(w - x);
+    let dy = r - y.min(h - y);
+    if dx <= 0.0 || dy <= 0.0 {
+        return true;
+    }
+    let n = tokens::glass::corner_exponent(radius, limit);
+    (dx / r).powf(n) + (dy / r).powf(n) <= 1.0
 }
 
 /// Interactive elements inside the upgraded capsule header / cards.
@@ -975,6 +1005,17 @@ pub struct ApprovalLayout {
 }
 
 impl ApprovalLayout {
+    pub fn for_skin(width: f64, height: f64, skin: crate::settings::UiSkin) -> Self {
+        let mut layout = Self::compute(width, height);
+        if skin == crate::settings::UiSkin::LiquidGlass {
+            let end = layout.confirm.x + layout.confirm.w;
+            layout.confirm.w = layout.confirm.w.min(164.0);
+            layout.confirm.x = end - layout.confirm.w;
+            layout.deny.x = (layout.confirm.x - layout.deny.w - 12.0).max(16.0);
+        }
+        layout
+    }
+
     pub fn compute(width: f64, height: f64) -> Self {
         let pad = 16.0;
         let gap = 10.0;
@@ -1066,7 +1107,7 @@ pub fn hit_test_mode(
     mode: &IslandMode,
     hub_snap: &HubSnapshot,
 ) -> UpgradedHit {
-    if !capsule_contains(x, y, width, height, 1.0) {
+    if !capsule_contains_for_skin(x, y, width, height, 1.0, hub_snap.skin) {
         return UpgradedHit::None;
     }
     match mode {
@@ -1076,7 +1117,7 @@ pub fn hit_test_mode(
                 return hub::SettingsLayout::compute(width, height, hub_snap).hit_test(x, y)
                     .map_or(UpgradedHit::Body, UpgradedHit::Hub);
             }
-            let layout = HubLayout::compute(width);
+            let layout = HubLayout::for_skin(width, hub_snap.skin);
             match layout.hit_test(x, y) {
                 Some(hub::HubHit::Reasoning(_) | hub::HubHit::FastToggle)
                     if !hub_snap.supports_brain_tuning || !hub_snap.connected => UpgradedHit::Body,
@@ -1085,7 +1126,7 @@ pub fn hit_test_mode(
             }
         }
         IslandMode::Approving { .. } => {
-            let layout = ApprovalLayout::compute(width, height);
+            let layout = ApprovalLayout::for_skin(width, height, hub_snap.skin);
             if layout.confirm.contains(x, y) {
                 UpgradedHit::ApproveConfirm
             } else if layout.deny.contains(x, y) {

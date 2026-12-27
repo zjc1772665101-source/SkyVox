@@ -58,6 +58,13 @@ pub const ROUTES: &[(&str, &str)] = &[("elements_at", "GET /element"), ("near", 
     ("sign_in", "POST /signin"), ("providers", "POST /show"), ("show", "POST /show"), ("chat", "POST /show"),
     ("subtitle", "POST /show"), ("voice", "POST /show")];
 
+/// Resolve privacy before creating the screenshot directory.
+pub fn no_shots() -> bool {
+    std::env::var("SKYVOX_NO_SHOTS").as_deref()==Ok("1") ||
+        kalino_base::places::read_private(&kalino_base::places::config().join("settings.json"))
+            .is_ok_and(|v| v["no_shots"]==true)
+}
+
 /// The permissions an agent still needs by its /health: the microphone's only when it is to be listened to.
 pub fn lacks(health: &Json, voice: bool) -> Vec<String> {
     let missing = health.get("missing").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
@@ -150,7 +157,7 @@ struct Watch {
 /// What the core keeps of an agent, shared with the threads that read its stream and send its panel's lines.
 struct Inner {
     link: Link,
-    shots: PathBuf,
+    shots: Option<PathBuf>,
     o: Options,
     push: AtomicBool,
     canvas: Mutex<Canvas>,
@@ -428,9 +435,12 @@ impl Inner {
     }
 
     fn reading(&self, obs_id: &str, t: f64, d: &Json, strip: &[u8]) -> Result<Observation, Trouble> {
+        if d.get("ok") == Some(&Value::Bool(false)) {
+            return Err(Trouble::Answer(error(d)));
+        }
         let picture = self.picture(d, strip)?;
-        let path = self.shots.join(format!("{obs_id}{}", if picture.starts_with(&[0xFF, 0xD8]) { ".jpg" } else { ".png" }));
-        std::fs::write(&path, &picture)?;
+        let shots = self.shots.as_deref().filter(|_| !d.contains_key("no_shots") || d["no_shots"] == false);
+        let image = kalino_base::frames::observation_image(shots,obs_id,&picture)?;
         let s = |k: &str| d.get(k).map_or(String::new(), py::str_of);
         let windows = d.get("windows").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter()
             .map(|v| Ok(Window { id: v.get("id").map_or(String::new(), py::str_of),
@@ -446,7 +456,7 @@ impl Inner {
                          focused: s("focused"), windows, elements,
                          screen: Screen { width: Num::Float(number(screen.first())?), height: Num::Float(number(screen.get(1))?),
                                           scale: Num::Float(float(d.get("scale"), 1.0)), origin: "top-left".into() },
-                         image: path.display().to_string() })
+                         image })
     }
 
     /// The overlay for an action: its label, and a ring where it lands when it lands on a point.
@@ -539,6 +549,32 @@ fn outcome(a: &Action, d: &Json) -> Outcome {
     if !ok(d) {
         return failed(&error(d));
     }
+    if a.kind=="scroll" {
+        let down = a.args.get("amount").and_then(Value::as_i64).unwrap_or_default() < 0;
+        let edge = if down { "scroll_at_end" } else { "scroll_at_top" };
+        if d.get(edge) == Some(&Value::Bool(true)) {
+            return ("done".into(), format!("{edge}=true"));
+        }
+        if let Some(scroll) = d.get("scroll").and_then(Value::as_object) {
+            let confirmed = if down {
+                scroll.get("at_bottom").and_then(Value::as_bool).unwrap_or(false)
+            } else {
+                scroll.get("at_top").and_then(Value::as_bool).unwrap_or(false)
+            };
+            if confirmed {
+                return ("done".into(), format!("{edge}=true"));
+            }
+            if let (Some(before), Some(after)) = (
+                scroll.get("before").and_then(Value::as_f64),
+                scroll.get("after").and_then(Value::as_f64),
+            ) {
+                return ("done".into(), format!("scroll_before={before:.1} scroll_after={after:.1}"));
+            }
+        }
+        if let Some(info) = d.get("info").and_then(Value::as_str) {
+            return ("done".into(), info.into());
+        }
+    }
     let Some(went) = wire::number(d.get(SCROLLED)).map(|n| n as i64) else { return done() };
     let asked = step_parts(&a.kind, &a.args).into_iter().filter(|(kind, _)| kind == "scroll")
         .filter_map(|(_, args)| wire::number(args.get("amount")).map(|n| n as i64))
@@ -546,15 +582,84 @@ fn outcome(a: &Action, d: &Json) -> Outcome {
     ("done".into(), scrolled(went, asked.unwrap_or(went)))
 }
 
+#[cfg(test)]
+#[test]
+fn scroll_outcome_reads_nested_agent_scroll_info() {
+    let down = Action {
+        kind: "scroll".into(),
+        args: [("amount".into(), json!(-30))].into_iter().collect(),
+        ..Action::default()
+    };
+    let mut at_bottom = Json::new();
+    at_bottom.insert("ok".into(), json!(true));
+    at_bottom.insert(
+        "scroll".into(),
+        json!({"scrollable": true, "before": 72.0, "after": 100.0, "at_top": false, "at_bottom": true}),
+    );
+    assert_eq!(outcome(&down, &at_bottom), ("done".into(), "scroll_at_end=true".into()));
+
+    let mut mid = Json::new();
+    mid.insert("ok".into(), json!(true));
+    mid.insert(
+        "scroll".into(),
+        json!({"scrollable": true, "before": 10.0, "after": 45.0, "at_top": false, "at_bottom": false}),
+    );
+    assert_eq!(outcome(&down, &mid), ("done".into(), "scroll_before=10.0 scroll_after=45.0".into()));
+
+    let up = Action {
+        kind: "scroll".into(),
+        args: [("amount".into(), json!(30))].into_iter().collect(),
+        ..Action::default()
+    };
+    let mut at_top = Json::new();
+    at_top.insert("ok".into(), json!(true));
+    at_top.insert(
+        "scroll".into(),
+        json!({"scrollable": true, "before": 25.0, "after": 0.0, "at_top": true, "at_bottom": false}),
+    );
+    assert_eq!(outcome(&up, &at_top), ("done".into(), "scroll_at_top=true".into()));
+}
+
+#[cfg(test)]
+#[test]
+fn private_observation_never_creates_shots() {
+    let shots=std::env::temp_dir().join(format!("skyvox-no-shots-{}",std::process::id())).join("shots");
+    let desktop=AgentDesktop::with_privacy("http://127.0.0.1",&shots,true,Options::default()).unwrap();
+    let data=json!({"image":"AQID","screen":[800,600]});
+    let obs=desktop.inner.reading("frame",0.,data.as_object().unwrap(),&[]).unwrap();
+    assert_eq!(kalino_base::frames::data_url(&obs).unwrap(),"data:image/png;base64,AQID");
+    assert!(!shots.exists());
+    let normal = AgentDesktop::with_privacy("http://127.0.0.1",&shots,false,Options::default()).unwrap();
+    let mut transient = data.clone();
+    transient["no_shots"] = json!(true);
+    let obs = normal.inner.reading("private",0.,transient.as_object().unwrap(),&[]).unwrap();
+    assert_eq!(obs.image,"data:image/png;base64,AQID");
+    assert!(!shots.join("private.png").exists());
+    if normal.inner.shots.is_some() {
+        let saved = normal.inner.reading("public",0.,data.as_object().unwrap(),&[]).unwrap();
+        assert_eq!(std::fs::read(saved.image).unwrap(),[1,2,3]);
+    }
+    let refused=json!({"ok":false,"error":"screenshots are disabled by privacy policy"});
+    let why=desktop.inner.reading("frame",0.,refused.as_object().unwrap(),&[]).unwrap_err();
+    assert_eq!(why.to_string(),"screenshots are disabled by privacy policy");
+}
+
 impl AgentDesktop {
     /// The agent at `url` (http://host:port, or host:port; its port AGENT_PORT when it names none), its pictures kept
     /// in `shots`.
     pub fn new(url: &str, shots: &Path, o: Options) -> std::io::Result<AgentDesktop> {
-        std::fs::create_dir_all(shots)?;
+        Self::with_privacy(url,shots,false,o)
+    }
+
+    pub fn with_privacy(url:&str,shots:&Path,private:bool,o:Options)->std::io::Result<AgentDesktop> {
+        let shots = if private || crate::agent::no_shots() { None } else {
+            std::fs::create_dir_all(shots)?;
+            Some(shots.to_owned())
+        };
         let link = Link::new(url, AGENT_PORT, &o.token, o.timeout);
         let push = o.push && o.tiles && !o.here;
         Ok(AgentDesktop { inner: Arc::new(Inner {
-            link, shots: shots.into(), push: AtomicBool::new(push), canvas: Mutex::new(Canvas::new()),
+            link, shots, push: AtomicBool::new(push), canvas: Mutex::new(Canvas::new()),
             painted: Condvar::new(), stream: Mutex::new(Watch::default()),
             squares: Mutex::new(VecDeque::new()), squared: AtomicUsize::new(0), received: AtomicUsize::new(0),
             pictures: Mutex::new(()),
@@ -760,10 +865,16 @@ impl Desktop for AgentDesktop {
         }
     }
 
-    /// A line in the conversation panel on the screen: the user's words ("user", each piece of talk with a `key` of
-    /// its own, sent again as more words come), what the assistant does or says ("assistant", with `detail` under it;
-    /// the same `key` again rewrites that line where it is), or how things stand ("note", its `tone` one of TONES or
-    /// none). Lines go out in order, on a thread of their own.
+    fn background_window(&self, name: &str) -> Option<Value> {
+        self.inner.call("POST","/background-window",Some(&json!({"name":name}))).ok()?
+            .remove("target").filter(Value::is_object)
+    }
+
+    fn feedback(&self, payload: Value) {
+        self.inner.send_in_order(payload);
+    }
+
+    /// Chat and feedback use one ordered queue independent of overlay status updates.
     fn chat(&self, who: &str, text: &str, key: &str, detail: &str, tone: &str) {
         let line: Json = [("who", who), ("text", text), ("key", key), ("detail", detail), ("tone", tone)].iter()
             .filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.to_string(), json!(v))).collect();

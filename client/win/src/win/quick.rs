@@ -11,10 +11,12 @@ use super::screen::scale;
 use crate::canvas::Rgb;
 use crate::island::ascii::{generate_shell_particles, lerp_rgb, ShellPalette};
 use crate::island::tokens::{
-    ACCENT_NEBULA_DEEP, reading::{ACCENT_SHIMMER as ACCENT_EMBER, ACCENT_EMBER_GLOW,
+    glass as gtok, ACCENT_NEBULA_DEEP,
+    reading::{ACCENT_SHIMMER as ACCENT_EMBER, ACCENT_EMBER_GLOW,
         BG_OBSIDIAN, BG_OBSIDIAN_CARD, TEXT_PRIMARY, TEXT_SECONDARY},
 };
 use crate::lang;
+use crate::settings::{active_skin, UiSkin};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::OnceLock;
@@ -50,6 +52,19 @@ const COLOR_DWM_BORDER: COLORREF = from_rgb(ACCENT_NEBULA_DEEP);
 const COLOR_TEXT: COLORREF = from_rgb(TEXT_PRIMARY);
 const COLOR_HINT: COLORREF = from_rgb(TEXT_SECONDARY);
 
+const COLOR_GLASS_BG: COLORREF = from_rgb(gtok::SHELL_BASE);
+const COLOR_GLASS_DWM_BORDER: COLORREF = COLORREF(0xFFFF_FFFE);
+const COLOR_GLASS_TEXT: COLORREF = rgb(245, 247, 252);
+const COLOR_GLASS_HINT: COLORREF = rgb(168, 178, 196);
+
+fn quick_hint_text(skin: UiSkin) -> String {
+    let base = lang::tr("Enter to send · Shift+Enter for new line · Esc to close", &[]);
+    match skin {
+        UiSkin::Ascii => format!("[ >_ ]  {base}"),
+        UiSkin::LiquidGlass => base,
+    }
+}
+
 pub struct Asks {
     pub submit: fn(String),
 }
@@ -76,6 +91,7 @@ fn shared() -> &'static QuickShared {
 struct QuickResources {
     brush_bg: HBRUSH,
     brush_edit: HBRUSH,
+    brush_glass_bg: HBRUSH,
     font_edit: HFONT,
     font_hint: HFONT,
     orig_edit_proc: isize,
@@ -85,6 +101,8 @@ thread_local! {
     static RES: RefCell<Option<QuickResources>> = const { RefCell::new(None) };
     static COMPOSING: Cell<bool> = const { Cell::new(false) };
     static CONSUMED: Cell<usize> = const { Cell::new(0) };
+    static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+    static OTHER_DRAFT: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 fn composing(edit: HWND) -> bool {
@@ -154,6 +172,7 @@ pub fn create(asks: Asks) {
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let brush_bg = CreateSolidBrush(COLOR_BG);
         let brush_edit = CreateSolidBrush(COLOR_EDIT_BG);
+        let brush_glass_bg = CreateSolidBrush(COLOR_GLASS_BG);
 
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
@@ -181,6 +200,7 @@ pub fn create(asks: Asks) {
         ) else {
             let _ = DeleteObject(brush_bg.into());
             let _ = DeleteObject(brush_edit.into());
+            let _ = DeleteObject(brush_glass_bg.into());
             return;
         };
 
@@ -200,7 +220,11 @@ pub fn create(asks: Asks) {
             &corner as *const _ as *const _,
             std::mem::size_of_val(&corner) as u32,
         );
-        let border = COLOR_DWM_BORDER.0;
+        let border = if active_skin() == UiSkin::LiquidGlass {
+            COLOR_GLASS_DWM_BORDER.0
+        } else {
+            COLOR_DWM_BORDER.0
+        };
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
@@ -233,10 +257,7 @@ pub fn create(asks: Asks) {
         .unwrap_or_default();
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(font_edit.0 as usize)), Some(LPARAM(1)));
 
-        let hint_text = format!(
-            "[ >_ ]  {}",
-            lang::tr("Enter to send · Shift+Enter for new line · Esc to close", &[])
-        );
+        let hint_text = quick_hint_text(active_skin());
         let hint = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("STATIC"),
@@ -260,6 +281,7 @@ pub fn create(asks: Asks) {
             *r.borrow_mut() = Some(QuickResources {
                 brush_bg,
                 brush_edit,
+                brush_glass_bg,
                 font_edit,
                 font_hint,
                 orig_edit_proc,
@@ -283,6 +305,35 @@ pub fn toggle() {
 /// Opens and focuses the Quick Text Input bar right below the Dynamic Island.
 pub fn open() {
     open_from(unsafe { GetForegroundWindow() });
+}
+
+fn background_text(text: &str) -> String {
+    if text.starts_with("后台") || text.to_ascii_lowercase().starts_with("background ") {
+        return text.to_owned();
+    }
+    let prefix = if lang::code() == "zh" { "后台帮我" } else { "Background " };
+    format!("{prefix}{text}")
+}
+
+// Swap drafts only on the UI thread. Neither dismissing the bar nor submitting a job can consume the other draft.
+fn switch_draft(edit: HWND, background: bool) {
+    if BACKGROUND.get() == background { return; }
+    let other = OTHER_DRAFT.with(|draft|draft.replace(read_and_clear_edit()));
+    let text = if background { background_text(&other) } else { other };
+    BACKGROUND.set(background);
+    unsafe {
+        let _ = SetWindowTextW(edit, &HSTRING::from(text.as_str()));
+        let end = text.encode_utf16().count();
+        const EM_SETSEL: u32 = 0x00B1;
+        SendMessageW(edit, EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+    }
+}
+
+pub fn open_background() {
+    open();
+    let edit = HWND(shared().edit_hwnd.load(Ordering::Relaxed) as *mut _);
+    if edit.is_invalid() || !is_focused() { return; }
+    switch_draft(edit, true);
 }
 
 pub fn open_from(fg: HWND) {
@@ -364,6 +415,7 @@ pub fn hide(restore_focus: bool) {
             }
         }
         let _ = ShowWindow(hwnd, SW_HIDE);
+        if BACKGROUND.get() { switch_draft(HWND(sh.edit_hwnd.load(Ordering::Relaxed) as *mut _), false); }
         COMPOSING.set(false);
     }
 }
@@ -378,7 +430,7 @@ fn read_and_clear_edit() -> String {
         let n = GetWindowTextLengthW(edit).max(0) as usize;
         let mut buf = vec![0u16; n + 1];
         let got = GetWindowTextW(edit, &mut buf).max(0) as usize;
-        let text = String::from_utf16_lossy(&buf[..got]).trim().to_string();
+        let text = String::from_utf16_lossy(&buf[..got]);
         let _ = SetWindowTextW(edit, w!(""));
         text
     }
@@ -386,11 +438,39 @@ fn read_and_clear_edit() -> String {
 
 fn submit_current() {
     let text = read_and_clear_edit();
+    let background = BACKGROUND.get();
     hide(true);
-    if !text.is_empty() {
+    if !text.trim().is_empty() {
         if let Some(asks) = shared().asks.get() {
-            (asks.submit)(text);
+            (asks.submit)(if background { background_text(&text) } else { text });
         }
+    }
+}
+
+/// Refreshes the Quick Text Input bar's visual chrome when the user switches skins.
+pub fn refresh_skin() {
+    let raw = shared().hwnd.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut _);
+    let skin = active_skin();
+    unsafe {
+        let border = if skin == UiSkin::LiquidGlass {
+            COLOR_GLASS_DWM_BORDER.0
+        } else {
+            COLOR_DWM_BORDER.0
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const _ as *const _,
+            std::mem::size_of_val(&border) as u32,
+        );
+        if let Ok(hint) = GetDlgItem(Some(hwnd), HINT_ID) {
+            let _ = SetWindowTextW(hint, &HSTRING::from(quick_hint_text(skin)));
+        }
+        let _ = InvalidateRect(Some(hwnd), None, true);
     }
 }
 
@@ -409,6 +489,7 @@ pub fn destroy() {
             unsafe {
                 let _ = DeleteObject(res.brush_bg.into());
                 let _ = DeleteObject(res.brush_edit.into());
+                let _ = DeleteObject(res.brush_glass_bg.into());
                 let _ = DeleteObject(res.font_edit.into());
                 let _ = DeleteObject(res.font_hint.into());
             }
@@ -483,16 +564,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             let s = unsafe { GetDpiForWindow(hwnd) }.max(96) as f64 / 96.0;
             let pad = k(10.0, s);
             let hint_h = k(20.0, s);
+            let is_glass = active_skin() == UiSkin::LiquidGlass;
             RES.with(|res| {
                 if let Some(res) = res.borrow().as_ref() {
                     unsafe {
-                        let _ = FillRect(hdc, &r, res.brush_bg);
+                        let _ = FillRect(hdc, &r, if is_glass { res.brush_glass_bg } else { res.brush_bg });
                         let well = RECT {
                             left: pad,
                             top: pad,
                             right: r.right - pad,
                             bottom: r.bottom - pad - hint_h,
                         };
+                        if is_glass {
+                            // The edit and hint share a single uninterrupted reading surface.
+                            return;
+                        }
                         let saved = SaveDC(hdc);
                         let _ = SelectObject(hdc, GetStockObject(NULL_PEN));
                         let _ = SelectObject(hdc, res.brush_edit.into());
@@ -559,20 +645,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(w.0 as *mut _);
+            let is_glass = active_skin() == UiSkin::LiquidGlass;
             unsafe {
-                SetTextColor(hdc, COLOR_TEXT);
-                SetBkColor(hdc, COLOR_EDIT_BG);
+                SetTextColor(hdc, if is_glass { COLOR_GLASS_TEXT } else { COLOR_TEXT });
+                SetBkColor(hdc, if is_glass { COLOR_GLASS_BG } else { COLOR_EDIT_BG });
             }
-            let brush = RES.with(|r| r.borrow().as_ref().map_or(0, |x| x.brush_edit.0 as isize));
+            let brush = RES.with(|r| {
+                r.borrow().as_ref().map_or(0, |x| {
+                    if is_glass { x.brush_glass_bg.0 as isize } else { x.brush_edit.0 as isize }
+                })
+            });
             LRESULT(brush)
         }
         WM_CTLCOLORSTATIC => {
             let hdc = HDC(w.0 as *mut _);
+            let is_glass = active_skin() == UiSkin::LiquidGlass;
             unsafe {
-                SetTextColor(hdc, COLOR_HINT);
+                SetTextColor(hdc, if is_glass { COLOR_GLASS_HINT } else { COLOR_HINT });
                 SetBkMode(hdc, TRANSPARENT);
             }
-            let brush = RES.with(|r| r.borrow().as_ref().map_or(0, |x| x.brush_bg.0 as isize));
+            let brush = RES.with(|r| {
+                r.borrow().as_ref().map_or(0, |x| {
+                    if is_glass { x.brush_glass_bg.0 as isize } else { x.brush_bg.0 as isize }
+                })
+            });
             LRESULT(brush)
         }
         WM_CLOSE => {
@@ -631,6 +727,12 @@ mod tests {
             SendMessageW(edit, WM_IME_ENDCOMPOSITION, None, None);
             assert!(!COMPOSING.get());
             layout_children(root);
+            switch_draft(edit, true);
+            SetWindowTextW(edit, w!("后台帮我写报告")).unwrap();
+            switch_draft(edit, false);
+            switch_draft(edit, true);
+            assert_eq!(read_and_clear_edit(), "后台帮我写报告");
+            switch_draft(edit, false);
             assert_eq!(read_and_clear_edit(), "保留草稿");
         }
         destroy();

@@ -27,7 +27,8 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
 use crate::api::{self, lock, Header, Stop};
-use crate::reply::{effort_instead, Asked, Client, Error, Grew, Piece, Reply};
+use crate::reply::{effort_instead, measure_conversation_images, ms_from_secs, opt_ms_from_secs, resolve_effort, Asked,
+                   Client, EffortResolution, Error, Grew, Piece, Reply, RequestMetrics};
 use crate::spend::Ledger;
 use crate::values::{self, count, or};
 
@@ -750,12 +751,280 @@ impl Sockets {
     }
 }
 
+/// A tracked tool call parsed incrementally from Responses API WebSocket stream events.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackedToolCall {
+    pub slot: usize,
+    pub item_id: String,
+    pub call_id: String,
+    pub output_index: Option<i64>,
+    pub name: String,
+    pub arguments: String,
+    pub completed: bool,
+    name_emitted: bool,
+    pending_deltas: Vec<String>,
+}
+
+impl TrackedToolCall {
+    /// Returns the parsed JSON object only when the call has completed and its arguments form a valid JSON object.
+    /// Incomplete or malformed JSON arguments are strictly rejected and never released for execution.
+    pub fn parsed_arguments(&self) -> Option<Map<String, Value>> {
+        if !self.completed || self.name.is_empty() {
+            return None;
+        }
+        let trimmed = self.arguments.trim();
+        let source = if trimmed.is_empty() { "{}" } else { trimmed };
+        serde_json::from_str::<Value>(source).ok()?.as_object().cloned()
+    }
+}
+
+/// Stateful Responses API WebSocket stream parser that correlates `response.output_item.added`,
+/// `response.function_call_arguments.delta`, `response.function_call_arguments.done`, and `response.output_item.done`
+/// via `item_id`, `call_id`, and `output_index`.
+///
+/// Safety invariant: each parallel function call gets its own slot (`Piece::Tool(slot, name)` + `Piece::Call(slot, delta)`),
+/// deltas arriving before a tool name is known are buffered until named, and only complete JSON objects are marked done.
+#[derive(Clone, Debug, Default)]
+pub struct WsStreamTracker {
+    slots: Vec<TrackedToolCall>,
+    by_item_id: HashMap<String, usize>,
+    by_call_id: HashMap<String, usize>,
+    by_output_index: HashMap<i64, usize>,
+}
+
+impl WsStreamTracker {
+    pub fn new() -> WsStreamTracker {
+        WsStreamTracker::default()
+    }
+
+    fn locate(&self, item_id: &str, call_id: &str, output_index: Option<i64>) -> Option<usize> {
+        if !item_id.is_empty() {
+            if let Some(&slot) = self.by_item_id.get(item_id) {
+                return Some(slot);
+            }
+        }
+        if !call_id.is_empty() {
+            if let Some(&slot) = self.by_call_id.get(call_id) {
+                return Some(slot);
+            }
+        }
+        if let Some(idx) = output_index {
+            if let Some(&slot) = self.by_output_index.get(&idx) {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn bind(&mut self, slot: usize, item_id: &str, call_id: &str, output_index: Option<i64>) {
+        if !item_id.is_empty() {
+            self.by_item_id.insert(item_id.to_string(), slot);
+            if self.slots[slot].item_id.is_empty() {
+                self.slots[slot].item_id = item_id.to_string();
+            }
+        }
+        if !call_id.is_empty() {
+            self.by_call_id.insert(call_id.to_string(), slot);
+            if self.slots[slot].call_id.is_empty() {
+                self.slots[slot].call_id = call_id.to_string();
+            }
+        }
+        if let Some(idx) = output_index {
+            self.by_output_index.insert(idx, slot);
+            if self.slots[slot].output_index.is_none() {
+                self.slots[slot].output_index = Some(idx);
+            }
+        }
+    }
+
+    fn ensure_slot(&mut self, item_id: &str, call_id: &str, output_index: Option<i64>) -> usize {
+        if let Some(slot) = self.locate(item_id, call_id, output_index) {
+            self.bind(slot, item_id, call_id, output_index);
+            return slot;
+        }
+        let slot = self.slots.len();
+        self.slots.push(TrackedToolCall { slot, ..TrackedToolCall::default() });
+        self.bind(slot, item_id, call_id, output_index);
+        slot
+    }
+
+    fn emit_name_and_flush(&mut self, slot: usize, name: &str, grew: Option<Grew>) {
+        if !name.is_empty() && self.slots[slot].name.is_empty() {
+            self.slots[slot].name = name.to_string();
+        }
+        if !self.slots[slot].name.is_empty() && !self.slots[slot].name_emitted {
+            self.slots[slot].name_emitted = true;
+            let tool_name = self.slots[slot].name.clone();
+            let pending = std::mem::take(&mut self.slots[slot].pending_deltas);
+            if let Some(g) = grew {
+                g(Piece::Tool(slot, &tool_name));
+                for chunk in &pending {
+                    if !chunk.is_empty() {
+                        g(Piece::Call(slot, chunk));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Processes a single Responses API WebSocket JSON event and emits safe `Piece` updates to `grew`.
+    pub fn on_event(&mut self, e: &Value, grew: Option<Grew>) {
+        let kind = e.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "response.output_item.added" => {
+                let Some(item) = e.get("item").and_then(Value::as_object) else { return };
+                if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                    return;
+                }
+                let item_id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                let output_index = e.get("output_index").and_then(Value::as_i64);
+                let slot = self.ensure_slot(item_id, call_id, output_index);
+                self.emit_name_and_flush(slot, name, grew);
+                if let Some(init_args) = item.get("arguments").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    if self.slots[slot].arguments.is_empty() {
+                        self.slots[slot].arguments.push_str(init_args);
+                        if self.slots[slot].name_emitted {
+                            if let Some(g) = grew {
+                                g(Piece::Call(slot, init_args));
+                            }
+                        } else {
+                            self.slots[slot].pending_deltas.push(init_args.to_string());
+                        }
+                    }
+                }
+            }
+            "response.output_text.delta" => {
+                if let Some(g) = grew {
+                    let said = or(e, "delta").and_then(Value::as_str).unwrap_or("");
+                    g(Piece::Text(said));
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                let said = or(e, "delta").and_then(Value::as_str).unwrap_or("");
+                let item_id = e.get("item_id").and_then(Value::as_str).unwrap_or("");
+                let call_id = e.get("call_id").and_then(Value::as_str).unwrap_or("");
+                let output_index = e.get("output_index").and_then(Value::as_i64);
+                let name_hint = e.get("name").and_then(Value::as_str).unwrap_or("");
+                if item_id.is_empty() && call_id.is_empty() && output_index.is_none() && self.slots.is_empty() {
+                    // Unidentified delta with no prior function_call metadata: never forward unnamed partial JSON.
+                    return;
+                }
+                let slot = self.ensure_slot(item_id, call_id, output_index);
+                if !name_hint.is_empty() {
+                    self.emit_name_and_flush(slot, name_hint, grew);
+                }
+                if !said.is_empty() {
+                    self.slots[slot].arguments.push_str(said);
+                    if self.slots[slot].name_emitted {
+                        if let Some(g) = grew {
+                            g(Piece::Call(slot, said));
+                        }
+                    } else {
+                        self.slots[slot].pending_deltas.push(said.to_string());
+                    }
+                }
+            }
+            "response.function_call_arguments.done" => {
+                let item_id = e.get("item_id").and_then(Value::as_str).unwrap_or("");
+                let call_id = e.get("call_id").and_then(Value::as_str).unwrap_or("");
+                let output_index = e.get("output_index").and_then(Value::as_i64);
+                let name_hint = e.get("name").and_then(Value::as_str).unwrap_or("");
+                let final_args = e.get("arguments").and_then(Value::as_str);
+                let Some(slot) = self.locate(item_id, call_id, output_index).or_else(|| {
+                    (!item_id.is_empty() || !call_id.is_empty() || output_index.is_some())
+                        .then(|| self.ensure_slot(item_id, call_id, output_index))
+                }) else {
+                    return;
+                };
+                self.finish_call(slot, name_hint, final_args, grew);
+            }
+            "response.output_item.done" => {
+                let Some(item) = e.get("item").and_then(Value::as_object) else { return };
+                if item.get("type").and_then(Value::as_str) != Some("function_call") {
+                    return;
+                }
+                let item_id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                let output_index = e.get("output_index").and_then(Value::as_i64);
+                let final_args = item.get("arguments").and_then(Value::as_str);
+                let slot = self.ensure_slot(item_id, call_id, output_index);
+                self.finish_call(slot, name, final_args, grew);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_call(&mut self, slot: usize, name_hint: &str, final_args: Option<&str>, grew: Option<Grew>) {
+        self.emit_name_and_flush(slot, name_hint, grew);
+        if let Some(args) = final_args {
+            let trimmed = args.trim();
+            let valid_json_obj = trimmed.is_empty()
+                || serde_json::from_str::<Value>(trimmed).ok().is_some_and(|v| v.is_object());
+            if !valid_json_obj {
+                // Keep incomplete/invalid JSON uncompleted so it is never released as a valid call.
+                self.slots[slot].completed = false;
+                return;
+            }
+            if self.slots[slot].arguments.is_empty() && !args.is_empty() {
+                self.slots[slot].arguments = args.to_string();
+                if self.slots[slot].name_emitted {
+                    if let Some(g) = grew {
+                        g(Piece::Call(slot, args));
+                    }
+                }
+            } else if !args.is_empty() && self.slots[slot].arguments != args {
+                if let Some(missing_suffix) = args.strip_prefix(&self.slots[slot].arguments) {
+                    let suffix = missing_suffix.to_string();
+                    self.slots[slot].arguments = args.to_string();
+                    if self.slots[slot].name_emitted && !suffix.is_empty() {
+                        if let Some(g) = grew {
+                            g(Piece::Call(slot, &suffix));
+                        }
+                    }
+                } else {
+                    self.slots[slot].arguments = args.to_string();
+                }
+            }
+            self.slots[slot].completed = !self.slots[slot].name.is_empty();
+        } else {
+            let trimmed = self.slots[slot].arguments.trim();
+            let valid_json_obj = trimmed.is_empty()
+                || serde_json::from_str::<Value>(trimmed).ok().is_some_and(|v| v.is_object());
+            self.slots[slot].completed = valid_json_obj && !self.slots[slot].name.is_empty();
+        }
+    }
+
+    pub fn tool_name_for_call(&self, call_id: &str) -> Option<&str> {
+        let &slot = self.by_call_id.get(call_id)?;
+        let name = self.slots[slot].name.as_str();
+        (!name.is_empty()).then_some(name)
+    }
+
+    pub fn tool_name_for_item(&self, item_id: &str) -> Option<&str> {
+        let &slot = self.by_item_id.get(item_id)?;
+        let name = self.slots[slot].name.as_str();
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// Returns only completed calls whose JSON arguments are valid complete objects.
+    pub fn completed_calls(&self) -> Vec<&TrackedToolCall> {
+        self.slots.iter().filter(|c| c.parsed_arguments().is_some()).collect()
+    }
+
+    pub fn all_calls(&self) -> &[TrackedToolCall] {
+        &self.slots
+    }
+}
+
 /// What came of one request on a connection.
 enum Exchange {
     FailedAfterOutput(api::ApiError),
-    Done(Value, BTreeMap<i64, Value>, f64),
+    Done(Value, BTreeMap<i64, Value>, f64, usize),
     /// The connection was closed before the request's first event: it is sent again on another.
-    Closed,
+    Closed(usize),
 }
 
 pub struct ChatGPTClient {
@@ -814,14 +1083,17 @@ impl ChatGPTClient {
         let mut s = self.sockets.take(&token, self.timeout, apart, stop)?;
         let (mut done, mut first, mut heard, mut keep) = (BTreeMap::new(), 0.0, false, false);
         let mut output = false;
+        let mut tracker = WsStreamTracker::new();
         let mut ask = Map::new();
         ask.insert("type".into(), json!("response.create"));
         ask.extend(body.clone());
+        let wire = values::dumps(&Value::Object(ask));
+        let sent_bytes = wire.len();
         let out = (|| -> Result<Exchange, Error> {
             if lock(&self.sockets.pool).retired { return Err(Error::SignIn("ChatGPT signed out".into())); }
             s.ws.get_ref().set_timeout(self.timeout);
-            if s.ws.send(Message::text(values::dumps(&Value::Object(ask)))).is_err() {
-                return Ok(Exchange::Closed);
+            if s.ws.send(Message::text(wire)).is_err() {
+                return Ok(Exchange::Closed(sent_bytes));
             }
             loop {
                 let text = match s.ws.read() {
@@ -834,7 +1106,7 @@ impl ChatGPTClient {
                     Ok(Message::Close(_)) | Err(_) if heard => {
                         return Err(api::Error::Cut("the plan's connection closed during the reply".into()).into());
                     }
-                    Ok(Message::Close(_)) | Err(_) => return Ok(Exchange::Closed),
+                    Ok(Message::Close(_)) | Err(_) => return Ok(Exchange::Closed(sent_bytes)),
                 };
                 let e: Value = serde_json::from_str(&text).map_err(|e| api::Error::Broken(format!("an event that is not JSON: {e}")))?;
                 heard = true;
@@ -850,17 +1122,13 @@ impl ChatGPTClient {
                     let status = count(or(&e, "status")) as u16;
                     return Err(api::Error::Api(api::ApiError::new(status, &values::dumps(&e), SOCKET)).into());
                 }
-                if kind == "response.output_item.added" {
-                    if first == 0.0 {
-                        first = began.elapsed().as_secs_f64();
-                    }
-                } else if let Some((_, piece)) = DELTAS.iter().find(|(k, _)| *k == kind) {
-                    if let Some(g) = grew {
-                        let said = or(&e, "delta").and_then(Value::as_str).unwrap_or("");
-                        // no call's name is told here, so no call is read as it comes: its pieces are shown alone
-                        g(if *piece == "text" { Piece::Text(said) } else { Piece::Call(0, said) });
-                    }
-                } else if kind == "response.output_item.done" && e.get("item").is_some_and(Value::is_object) {
+                if first == 0.0 && (kind == "response.output_item.added"
+                    || DELTAS.iter().any(|(k, _)| *k == kind))
+                {
+                    first = began.elapsed().as_secs_f64();
+                }
+                tracker.on_event(&e, grew);
+                if kind == "response.output_item.done" && e.get("item").is_some_and(Value::is_object) {
                     let at = e.get("output_index").and_then(Value::as_i64).unwrap_or(done.len() as i64);
                     done.insert(at, e["item"].clone());
                 } else if FINAL.contains(&kind) {
@@ -872,7 +1140,7 @@ impl ChatGPTClient {
                         output |= resp["output"].as_array().is_some_and(|items| !items.is_empty());
                         return Err(api::Error::Api(api::ApiError::new(status as u16, &values::dumps(&error), SOCKET)).into());
                     }
-                    return Ok(Exchange::Done(resp, std::mem::take(&mut done), first));
+                    return Ok(Exchange::Done(resp, std::mem::take(&mut done), first, sent_bytes));
                 }
             }
         })();
@@ -899,28 +1167,73 @@ impl ChatGPTClient {
     fn ask_with_tier(&self, instructions: &str, items: &[Value], tools: &[Value], effort: &str, apart: bool,
                      stop: Option<&Stop>, grew: Option<Grew>, fast: bool) -> Result<Reply, Error> {
         let (mut refreshed, mut reopened, mut reconnected, mut changed_effort) = (false, false, false, false);
+        let base_resolution = resolve_effort("chatgpt", &self.model, effort, false);
+        let (image_bytes, history_image_bytes, image_count) = measure_conversation_images(items);
+        let overall_t0 = Instant::now();
+        let mut attempts: u32 = 0;
+        let mut total_request_bytes: usize = 0;
         // One retry per cause, including each of the three independently rejected fields.
         for _ in 0..8 {
             let mut kw = Map::new();
             kw.insert("model".into(), json!(self.model));
             kw.insert("input".into(), Value::Array([developer(instructions)].into_iter().chain(items.iter().cloned()).collect()));
-            kw.insert("tools".into(), json!(tools));
+            if !tools.is_empty() {
+                kw.insert("tools".into(), json!(tools));
+            }
             kw.insert("store".into(), json!(false));
             kw.insert("parallel_tool_calls".into(), json!(true));
             if fast && !apart && !lock(&self.without).contains("service_tier") {
                 kw.insert("service_tier".into(), json!("priority"));
             }
-            if !effort.is_empty() && !lock(&self.without).contains("reasoning") {
-                let instead = lock(&self.efforts).get(effort).cloned().unwrap_or_else(|| effort.into());
-                kw.insert("reasoning".into(), json!({"effort": instead}));
-            }
+            let without_reasoning = lock(&self.without).contains("reasoning");
+            let cached_override = lock(&self.efforts).get(effort).cloned();
+            let resolution = if effort.is_empty() {
+                EffortResolution::exact("", "")
+            } else if without_reasoning {
+                EffortResolution::downgraded(effort, "provider_default", "reasoning_field_unsupported")
+            } else if let Some(over) = cached_override {
+                kw.insert("reasoning".into(), json!({"effort": over}));
+                if over != effort {
+                    EffortResolution::downgraded(effort, &over, "provider_refused_effort_fallback")
+                } else {
+                    EffortResolution::exact(effort, &over)
+                }
+            } else {
+                let effective = if base_resolution.effective_effort.is_empty() {
+                    effort.to_string()
+                } else {
+                    base_resolution.effective_effort.clone()
+                };
+                kw.insert("reasoning".into(), json!({"effort": effective}));
+                base_resolution.clone()
+            };
             if self.keep_reasoning && !lock(&self.without).contains("include") {
                 kw.insert("include".into(), json!(["reasoning.encrypted_content"]));
             }
             let t0 = Instant::now();
+            attempts += 1;
             let e = match self.exchange(&kw, t0, apart, stop, grew) {
-                Ok(Exchange::Done(resp, done, first)) => return Ok(reply(&resp, done, first, t0)),
-                Ok(Exchange::Closed) => {              // the API closed it while it waited, and likely the others too
+                Ok(Exchange::Done(resp, done, first, sent_bytes)) => {
+                    total_request_bytes += sent_bytes;
+                    let mut out = reply(&resp, done, first, t0);
+                    let mut metrics = RequestMetrics {
+                        request_bytes: total_request_bytes,
+                        image_bytes,
+                        history_image_bytes,
+                        image_count,
+                        ttft_ms: opt_ms_from_secs(first),
+                        first_action_ms: None,
+                        total_ms: ms_from_secs(overall_t0.elapsed().as_secs_f64()),
+                        attempts,
+                        ..RequestMetrics::default()
+                    };
+                    metrics.apply_effort(&resolution);
+                    out.effort = Some(resolution);
+                    out.metrics = Some(metrics);
+                    return Ok(out);
+                }
+                Ok(Exchange::Closed(sent_bytes)) => {  // the API closed it while it waited, and likely the others too
+                    total_request_bytes += sent_bytes;
                     if reopened {
                         return Err(api::Error::Broken("the plan's connection closed again".into()).into());
                     }
@@ -1021,6 +1334,8 @@ fn reply(resp: &Value, done: BTreeMap<i64, Value>, first: f64, t0: Instant) -> R
         request_id: or(resp, "id").and_then(Value::as_str).unwrap_or("").into(),
         model: or(resp, "model").and_then(Value::as_str).unwrap_or("").into(),
         before: None,
+        effort: None,
+        metrics: None,
     }
 }
 

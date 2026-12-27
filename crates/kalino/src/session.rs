@@ -37,6 +37,8 @@ pub struct Options {
     pub local_asr: kalino_voice::hear::LocalAsr,
     pub voice_preset: String,
     pub no_cua: bool,
+    pub no_shots: bool,
+    pub mode: kalino_base::protocol::InteractionMode,
     pub no_mcp: bool,
     pub mcp_config: String,
     pub voice_threads: usize,
@@ -128,7 +130,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             text: String::new(), voice: Vec::new(), then: Vec::new(), gap: 1.5,
-            voice_preset: String::new(), no_cua: false, voice_threads: kalino_voice::hear::default_threads(),
+            voice_preset: String::new(), no_cua: false, no_shots:false, mode:Default::default(), voice_threads: kalino_voice::hear::default_threads(),
             no_mcp: false, mcp_config: String::new(),
             qvoice: String::new(), local_asr: Default::default(), stt: Default::default(), fast: None, reasoning: None,
             context: String::new(), hotwords: Vec::new(), open_mic: false,
@@ -157,6 +159,8 @@ impl Options {
     /// Every field by its name, as Python's vars(Options) has them.
     pub fn fields(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
+        if self.no_shots { m.insert("no_shots".into(),serde_json::json!(true)); }
+        if self.mode!=kalino_base::protocol::InteractionMode::Command {m.insert("mode".into(),serde_json::json!(self.mode));}
         m.insert("text".into(), serde_json::json!(self.text));
         m.insert("voice".into(), serde_json::json!(self.voice));
         m.insert("then".into(), serde_json::json!(self.then));

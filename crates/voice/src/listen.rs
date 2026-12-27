@@ -2,22 +2,84 @@
 //! hears whether someone is speaking, Smart Turn v3.2 (BSD-2-Clause) whether they have finished their turn. Silero
 //! takes 512 samples at a time (32 ms) and keeps its state between them, so each utterance gets a fresh stream; a 160
 //! ms window counts as speech by its loudest chunk. Smart Turn hears the last 8 s up to now (zeros in front when
-//! shorter), as Whisper's log-mel features. The endpointer waits PAUSE quiet windows (0.64 s) before it asks Smart
-//! Turn.
+//! shorter), as Whisper's log-mel features. Open-mic commands ask Smart Turn after 320 ms of quiet
+//! with streaming recognition or 480 ms with final-only recognition.
 
-use crate::endpoint::Judge;
+use crate::endpoint::{EndpointConfig, Judge, THETA};
 use crate::mel::{samples, Mel, SR};
 use crate::models::model;
 use crate::onnx::{floats, Inputs, Net};
 use ort::value::Tensor;
 use std::sync::Arc;
 
-pub const PAUSE: usize = 4;          // 640 ms before asking Smart Turn, after speculative final
+pub const PAUSE: usize = 4;          // legacy recording playback threshold
+pub const PAUSE_OFFLINE: usize = 3;
+pub const PAUSE_STREAM: usize = 2;
+pub const HOLD: usize = 6;           // 960 ms for ordinary open-mic commands
+pub const PAUSE_FAST: usize = 2;     // 320 ms early commit window for closed deterministic short commands
+pub const PAUSE_DICTATION: usize = 5; // 800 ms relaxed pause window for long dictation
+pub const HOLD_DICTATION: usize = 12; // 1.92 s hard limit for long dictation pauses
 pub const VAD_STEP: usize = 512;     // Silero's step at 16 kHz
 pub const CONTEXT: usize = 64;       // samples of the previous step it sees again
 pub const SECONDS: usize = 8;        // Smart Turn hears the last 8 s
 pub const MELS: usize = 80;
 const STATE: usize = 2 * 128;        // Silero's state, (2, 1, 128)
+
+/// Recommended endpoint configuration for open-mic command mode (supports `EarlyCommitHint`).
+pub const fn open_mic_command_config() -> EndpointConfig {
+    command_config_for_lull(true)
+}
+
+pub(crate) const fn command_config_for_lull(on_lull: bool) -> EndpointConfig {
+    let need = if on_lull { PAUSE_STREAM } else { PAUSE_OFFLINE };
+    let mut cfg = EndpointConfig::open_mic(need, THETA, HOLD);
+    cfg.early_need = PAUSE_FAST;
+    cfg
+}
+
+/// Recommended endpoint configuration for long dictation mode (early commit disabled, relaxed HOLD).
+pub const fn open_mic_dictation_config() -> EndpointConfig {
+    EndpointConfig::dictation(PAUSE_DICTATION, THETA, HOLD_DICTATION)
+}
+
+#[test]
+fn open_mic_thresholds_follow_recognizer_capabilities() {
+    for (lull, need) in [(false, 3), (true, 2)] {
+        let cfg = command_config_for_lull(lull);
+        assert_eq!((cfg.need, cfg.hold), (need, 6));
+    }
+    let dictation = open_mic_dictation_config();
+    assert_eq!((dictation.need, dictation.hold), (5, 12));
+}
+
+/// Recommended endpoint configuration for push-to-talk ("release key = period").
+pub const fn push_to_talk_config() -> EndpointConfig {
+    EndpointConfig::push_to_talk()
+}
+
+/// Decode arbitrary-length PCM16-LE byte chunks (10 ms / 20 ms / 100 ms or even odd byte splits)
+/// into normalized `f32` samples without losing a single byte across chunk boundaries.
+pub fn decode_pcm16_streaming(pcm: &[u8], byte_rem: &mut Option<u8>, out: &mut Vec<f32>) {
+    let mut slice = pcm;
+    if let Some(lo) = byte_rem.take() {
+        if let Some((&hi, rest)) = slice.split_first() {
+            out.push(i16::from_le_bytes([lo, hi]) as f32 / 32768.0);
+            slice = rest;
+        } else {
+            *byte_rem = Some(lo);
+            return;
+        }
+    }
+    let chunks = slice.chunks_exact(2);
+    let rem = chunks.remainder();
+    out.reserve(chunks.len());
+    for b in chunks {
+        out.push(i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0);
+    }
+    if let Some(&last) = rem.first() {
+        *byte_rem = Some(last);
+    }
+}
 
 /// numpy's sum of float32 values (pairwise, eight at a time), so these features are the core's to the bit.
 fn sum(x: &[f32]) -> f32 {
@@ -107,11 +169,23 @@ pub struct VadStream {
     state: Vec<f32>,
     context: Vec<f32>,
     rest: Vec<f32>,
+    byte_rem: Option<u8>,
 }
 
 impl VadStream {
     pub fn new(listener: Arc<Listener>) -> VadStream {
-        VadStream { listener, state: vec![0.0; STATE], context: vec![0.0; CONTEXT], rest: Vec::new() }
+        VadStream {
+            listener,
+            state: vec![0.0; STATE],
+            context: vec![0.0; CONTEXT],
+            rest: Vec::new(),
+            byte_rem: None,
+        }
+    }
+
+    /// Number of buffered float samples waiting to complete the next 512-sample Silero step.
+    pub fn pending_samples(&self) -> usize {
+        self.rest.len()
     }
 
     /// Float samples recorded since the last call; the speech probability of each whole step.
@@ -119,27 +193,53 @@ impl VadStream {
         let mut x = std::mem::take(&mut self.rest);
         x.extend_from_slice(samples);
         let mut out = Vec::new();
-        let net = &self.listener.vad;
         let mut i = 0;
         while i + VAD_STEP <= x.len() {
-            let step: Vec<f32> = self.context.iter().chain(&x[i..i + VAD_STEP]).copied().collect();
-            let e = |e: ort::Error| e.to_string();
-            let input = Tensor::from_array((vec![1usize, CONTEXT + VAD_STEP], step.clone())).map_err(e)?;
-            let inputs: Inputs = vec![
-                ("input".into(), input.into()),
-                ("state".into(), Tensor::from_array((vec![2usize, 1, 128], self.state.clone())).map_err(e)?.into()),
-                ("sr".into(), Tensor::from_array((Vec::<usize>::new(), vec![SR as i64])).map_err(e)?.into()),
-            ];
-            let (prob, state) = net.run(inputs, None, |o| {
-                Ok((floats(o, &net.outputs[0].0)?.1[0], floats(o, &net.outputs[1].0)?.1.to_vec()))
-            })?;
-            self.state = state;
-            self.context = step[step.len() - CONTEXT..].to_vec();
-            out.push(prob as f64);
+            let prob = self.run_step(&x[i..i + VAD_STEP])?;
+            out.push(prob);
             i += VAD_STEP;
         }
         self.rest = x[i..].to_vec();
         Ok(out)
+    }
+
+    /// Streaming PCM16-LE wrapper safe for small packets (10 ms / 20 ms / odd byte splits).
+    pub fn hear_pcm16(&mut self, pcm: &[u8]) -> Result<Vec<f64>, String> {
+        let mut floats_buf = Vec::with_capacity(pcm.len() / 2 + 1);
+        decode_pcm16_streaming(pcm, &mut self.byte_rem, &mut floats_buf);
+        self.hear(&floats_buf)
+    }
+
+    /// Zero-pad and evaluate any remaining `< VAD_STEP` tail samples on push-to-talk key release.
+    pub fn flush_tail(&mut self) -> Result<Option<f64>, String> {
+        self.byte_rem = None;
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        let mut tail = std::mem::take(&mut self.rest);
+        tail.resize(VAD_STEP, 0.0);
+        self.run_step(&tail).map(Some)
+    }
+
+    fn run_step(&mut self, slice: &[f32]) -> Result<f64, String> {
+        let net = &self.listener.vad;
+        let mut step = Vec::with_capacity(CONTEXT + VAD_STEP);
+        step.extend_from_slice(&self.context);
+        step.extend_from_slice(slice);
+        let e = |e: ort::Error| e.to_string();
+        let input = Tensor::from_array((vec![1usize, CONTEXT + VAD_STEP], step.clone())).map_err(e)?;
+        let inputs: Inputs = vec![
+            ("input".into(), input.into()),
+            ("state".into(), Tensor::from_array((vec![2usize, 1, 128], self.state.clone())).map_err(e)?.into()),
+            ("sr".into(), Tensor::from_array((Vec::<usize>::new(), vec![SR as i64])).map_err(e)?.into()),
+        ];
+        let (prob, state) = net.run(inputs, None, |o| {
+            Ok((floats(o, &net.outputs[0].0)?.1[0], floats(o, &net.outputs[1].0)?.1.to_vec()))
+        })?;
+        self.state = state;
+        self.context.clear();
+        self.context.extend_from_slice(&step[step.len() - CONTEXT..]);
+        Ok(prob as f64)
     }
 }
 

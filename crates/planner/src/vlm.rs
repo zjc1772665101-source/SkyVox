@@ -11,10 +11,11 @@ use crate::brief::{how_it_ran, noted, shortcuts_said, taken};
 use crate::brief::{click_of, folded, int_of, is_talk, laid_out, lines, miscalled, named, not_carried_out, number, only_waits,
                    open_app, own_tools, round_and_round, round_of, identity, screen_date, spoken_over, to_type,
                    wait_seconds, yes_answer, yes_question, check_answer, done_question, every, found, open_app_tool,
-                   replaced, Begins, Call, Failed, GivenUp, Heard, Machine, Planner, Tool, Writing, ALONGSIDE_TEXT,
-                   BATCH_TEXT, COLLAPSED, SPEECH_TEXT, TALK_QUESTION, UNFINISHED, WATCH_TEXT};
+                   replaced, Begins, Call, Failed, GivenUp, Heard, ImageBudget, Machine, Planner, TextPlanReply,
+                   TextPlanRequest, Tool, Writing, ALONGSIDE_TEXT, BATCH_TEXT, COLLAPSED, SPEECH_TEXT, TALK_QUESTION,
+                   TEXT_FAST_PATH_SYSTEM, UNFINISHED, WATCH_TEXT};
 use kalino_agent_core::frame::Frame;
-use kalino_base::frames::{changed_parts, data_url, glance, pixels_of, same_screen, shrunk, Grey, Part};
+use kalino_base::frames::{changed_parts, data_url, glance, glance_and_pixels, same_screen, shrunk_frame, Grey, Part};
 use kalino_base::json::{self as pyjson, PLAIN, WIRE};
 use kalino_base::lang::tr;
 use kalino_base::lexicon::{bare, thing_clicked};
@@ -22,6 +23,7 @@ use kalino_base::protocol::{check_decision, period, CheckDone, CheckYes, Decisio
                             LONGEST_LOOP, OFF_SCREEN};
 use kalino_base::{keys, py};
 use kalino_models::api::{self, Header};
+use kalino_models::reply::{measure_with_current_tail, ms_from_secs, opt_ms_from_secs, EffortResolution, RequestMetrics};
 use kalino_models::server::{OLLAMA, VLLM};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -407,13 +409,16 @@ fn round1(x: f64) -> f64 {
 /// The calls with each point given in a changed part moved onto the screen's 0..999 square. `parts`: every part shown
 /// in the conversation, numbered from 1. A number that names no part leaves the point as given.
 pub fn on_screen(calls: Vec<Json>, parts: &[View]) -> Vec<Json> {
+    map_points(calls, |i| parts.get(i).map(|p| p.2))
+}
+
+fn map_points(calls: Vec<Json>, bounds: impl Fn(usize) -> Option<(f64, f64, f64, f64)>) -> Vec<Json> {
     calls.into_iter().map(|c| {
         let Some(part) = c.get("part") else { return c };
         let n = found(r"\d+", &py::str_of(part)).and_then(|m| m.get(0).and_then(|g| g.as_str().parse::<usize>().ok()))
             .unwrap_or(0);
         let mut c: Json = c.into_iter().filter(|(k, _)| k != "part").collect();
-        if let Some((x, y)) = xy(&c).filter(|_| (1..=parts.len()).contains(&n)) {
-            let (l, t, r, b) = parts[n - 1].2;
+        if let Some(((x, y), (l, t, r, b))) = xy(&c).zip(n.checked_sub(1).and_then(&bounds)) {
             c.insert("coordinate".into(), json!([round1(999.0 * l + x * (r - l)), round1(999.0 * t + y * (b - t))]));
         }
         c
@@ -625,6 +630,8 @@ impl From<&str> for Url {
 pub struct Turn {
     /// the picture as a data URL; "" once collapsed for good
     pub image: Url,
+    /// Exact overview sent alongside delta parts. The original image remains available for loop checks.
+    overview: Option<Url>,
     /// what the model said after thinking, its call in Qwen's XML form included
     pub reply: String,
     /// its thinking, sent back in the message's reasoning field
@@ -826,7 +833,9 @@ struct State {
     /// turns before this one are dropped and their words let go (release)
     let_go: usize,
     context: i64,
+    budget: ImageBudget,
     calls: Vec<Call>,
+    metrics: Vec<RequestMetrics>,
     warmups: Vec<(f64, i64, i64)>,
     resalted: Vec<String>,
 }
@@ -849,12 +858,14 @@ pub struct VLMPlanner {
     shared: Arc<Shared>,
 }
 
-/// One request's reply as it came: its text (its calls in Qwen's form), its thinking, its usage, why it stopped.
+/// One request's reply as it came: its text (its calls in Qwen's form), its thinking, its usage, why it stopped,
+/// and the serialized request byte count (redacted telemetry).
 struct Reply {
     text: String,
     reasoning: String,
     usage: Value,
     finish: String,
+    request_bytes: usize,
 }
 
 impl VLMPlanner {
@@ -868,6 +879,16 @@ impl VLMPlanner {
 
     pub fn settings(&self) -> &Settings {
         &self.shared.s
+    }
+
+    /// Configures per-turn historical image budget limits for self-hosted VLM sessions.
+    pub fn set_image_budget(&self, budget: ImageBudget) {
+        self.shared.lock().budget = budget;
+    }
+
+    /// Returns the active per-turn image budget.
+    pub fn image_budget(&self) -> ImageBudget {
+        self.shared.lock().budget.clone()
     }
 
     /// Where a conversation read ahead in the background goes in place of a thread that reads it in (tests); None
@@ -1010,17 +1031,43 @@ impl Shared {
         if lead.is_empty() { text } else { format!("{lead}\n\n{text}") }
     }
 
-    fn images(&self, parts: Option<&Vec<View>>) -> usize {
+    fn images(&self, parts: Option<usize>) -> usize {
         match parts {
             None => 1,
-            Some(p) => p.len() + usize::from(!p.is_empty() && self.s.delta_whole > 0),
+            Some(n) => n + usize::from(n > 0 && self.s.delta_whole > 0),
         }
     }
 
     fn fold(&self, st: &State, new: usize) -> usize {
-        let mut images: Vec<usize> = st.turns.iter().map(|t| self.images(t.parts.as_ref())).collect();
+        let mut images: Vec<usize> = st.turns.iter().map(|t| self.images(t.parts.as_ref().map(Vec::len))).collect();
         images.push(new);
-        folded(&images, st.folded, self.s.image_max, self.s.fold, self.s.image_limit)
+        let budget = &st.budget;
+        let tighten = self.s.resend || budget.max_images > 0 && budget.max_images < self.s.image_max;
+        let keep = if tighten && budget.max_images > 0 {
+            self.s.image_max.min(budget.max_images).max(1)
+        } else {
+            self.s.image_max
+        };
+        let limit = if tighten && budget.max_images > 0 {
+            if self.s.image_limit > 0 { self.s.image_limit.min(budget.max_images) } else { budget.max_images }
+        } else {
+            self.s.image_limit
+        };
+        let mut n = folded(&images, st.folded, keep, self.s.fold.max(1), limit);
+        if budget.max_history_image_bytes > 0 && self.s.resend && n < st.turns.len() {
+            let turn_bytes = |t: &Turn| -> usize {
+                match &t.parts {
+                    None => t.image.len(),
+                    Some(parts) => parts.iter().map(|p| p.1.len()).sum(),
+                }
+            };
+            let mut total: usize = st.turns[n..].iter().map(turn_bytes).sum();
+            while n < st.turns.len() && total > budget.max_history_image_bytes {
+                total = total.saturating_sub(turn_bytes(&st.turns[n]));
+                n += 1;
+            }
+        }
+        n
     }
 
     fn layout(&self, st: &State, now: Option<&Heard>) -> Vec<String> {
@@ -1031,26 +1078,21 @@ impl Shared {
         laid_out(&heard, self.s.spoken, &self.s.regroup)
     }
 
-    /// The model's calls since it last spoke to the user, oldest first, each as sorted JSON.
-    fn run(&self, st: &State) -> Vec<String> {
-        let mut run = Vec::new();
-        for t in st.turns.iter().rev() {
-            if t.told() {
-                break;
-            }
-            run.insert(0, calls_key(&t.read().calls));
-        }
-        run
-    }
-
-    fn came_back(&self, st: &State, glanced: Option<&Grey>) -> bool {
-        let p = period(&self.run(st)).0;
-        p > 0 && (p..=LONGEST_LOOP).step_by(p).any(|k| {
+    /// Compute the loop warning, number of turns to hush and next repeated action from one history scan.
+    fn loop_info(&self, st: &State, glanced: Option<&Grey>) -> (String, usize, String) {
+        let start = st.turns.iter().rposition(Turn::told).map_or(0, |i| i + 1);
+        let run: Vec<_> = st.turns[start..].iter().map(|t| calls_key(&t.read().calls)).collect();
+        let (p, rounds) = period(&run);
+        if p > 0 && (p..=LONGEST_LOOP).step_by(p).any(|k| {
             st.turns.len() >= k && same_screen(st.turns[st.turns.len() - k].glance.as_ref(), glanced)
-        })
+        }) {
+            (round_and_round(&run), p * rounds, run[run.len() - p].clone())
+        } else {
+            Default::default()
+        }
     }
 
-    fn note(&self, st: &State, history: &[Record], glanced: Option<&Grey>, unfinished: &str) -> String {
+    fn note(&self, st: &State, history: &[Record], loop_warning: String, unfinished: &str) -> String {
         let Some(last) = st.turns.last() else { return String::new() };
         if !unfinished.is_empty() && last.ended {
             return UNFINISHED.replace("{why}", unfinished);
@@ -1064,16 +1106,13 @@ impl Shared {
             // Told only that, a model that wrote its point in pixels goes on looking for the screen's edge.
             return format!("{why} {GRID}");
         }
-        if !why.is_empty() {
-            return why;
-        }
-        if self.came_back(st, glanced) { round_and_round(&self.run(st)) } else { String::new() }
+        if why.is_empty() { loop_warning } else { why }
     }
 
     fn repeated(&self, st: &State) -> bool {
-        let calls: Vec<String> = st.turns.iter().rev().take(2).rev().filter(|t| t.called)
-            .map(|t| t.reply.find("<tool_call>").map_or(t.reply.clone(), |i| t.reply[i..].to_string())).collect();
-        calls.len() == 2 && calls[0] == calls[1]
+        let [.., a, b] = &st.turns[..] else { return false };
+        let call = |s: &str| s.find("<tool_call>").unwrap_or(0);
+        a.called && b.called && a.reply[call(&a.reply)..] == b.reply[call(&b.reply)..]
     }
 
     fn thinks(&self, st: &State, now: &Heard, note: &str, image: &str) -> bool {
@@ -1102,9 +1141,8 @@ impl Shared {
     }
 
     fn trim(&self, st: &mut State, over: bool) {
-        let sizes: Vec<i64> = st.calls[st.trimmed.min(st.calls.len())..].iter().map(|c| c.prompt_tokens).filter(|t| *t != 0)
-            .collect();
-        if !(over || sizes.last().is_some_and(|s| *s as f64 > ROOM * st.context as f64)) {
+        let last = st.calls[st.trimmed.min(st.calls.len())..].iter().rev().find(|c| c.prompt_tokens != 0);
+        if !(over || last.is_some_and(|c| c.prompt_tokens as f64 > ROOM * st.context as f64)) {
             return;
         }
         let left = st.turns.len() as i64 - st.dropped as i64;
@@ -1116,35 +1154,35 @@ impl Shared {
         st.trimmed = st.calls.len();
     }
 
-    fn picture(&self, st: &mut State, img: &Url) -> Value {
+    fn picture(&self, uids: &mut HashMap<Url, String>, held: &HashSet<String>, img: &Url) -> Value {
         if self.s.resend {
             return json!({"type": "image_url", "image_url": {"url": &**img}});
         }
-        let uid = st.uids.entry(img.clone()).or_insert_with(|| {
+        let uid = uids.entry(img.clone()).or_insert_with(|| {
             let digest = Sha256::digest(img.as_bytes());
             let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
             format!("osd-{}", &hex[..40])
         }).clone();
-        if st.held.contains(&uid) {
+        if held.contains(&uid) {
             return json!({"type": "image_url", "image_url": null, "uuid": uid});
         }
         json!({"type": "image_url", "image_url": {"url": &**img}, "uuid": uid})
     }
 
-    fn shown(&self, st: &mut State, img: &Url, parts: Option<&Vec<View>>, first: usize) -> Vec<Value> {
-        let Some(parts) = parts else { return vec![self.picture(st, img)] };
+    fn shown(&self, uids: &mut HashMap<Url, String>, held: &HashSet<String>, img: &Url,
+             parts: Option<&Vec<View>>, first: usize) -> Vec<Value> {
+        let Some(parts) = parts else { return vec![self.picture(uids, held, img)] };
         if parts.is_empty() {
             return vec![json!({"type": "text", "text": format!("{CHANGED} none.")})];
         }
         let mut out = vec![json!({"type": "text", "text": CHANGED})];
         for (k, (place, url, _)) in parts.iter().enumerate() {
             out.push(json!({"type": "text", "text": format!("\nPart {} at {place}:", first + k)}));
-            out.push(self.picture(st, &url.as_str().into()));
+            out.push(self.picture(uids, held, &url.as_str().into()));
         }
         if self.s.delta_whole > 0 {
             out.push(json!({"type": "text", "text": format!("\n{WHOLE}")}));
-            let small = shrunk(img, self.s.delta_whole).unwrap_or_else(|_| img.to_string());
-            out.push(self.picture(st, &small.into()));
+            out.push(self.picture(uids, held, img));
         }
         out
     }
@@ -1157,23 +1195,25 @@ impl Shared {
     /// then, against which a turn planned while they were still spoken goes back as its call alone (spoken_over).
     fn messages(&self, st: &mut State, image: &Url, words: &[String], note: &str, parts: Option<&Vec<View>>, now: &Heard)
                 -> Vec<Value> {
-        st.folded = self.fold(st, self.images(parts));
+        st.folded = self.fold(st, self.images(parts.map(Vec::len)));
         let today = st.today.clone();
-        let mut msgs = vec![json!({"role": "system", "content": [{"type": "text", "text": self.system(&today)}]})];
-        let mut images: Vec<Url> = st.turns.iter().map(|t| t.image.clone()).collect();
-        images.push(image.clone());
-        let mut shown: Vec<Option<Vec<View>>> = st.turns.iter().map(|t| t.parts.clone()).collect();
-        shown.push(parts.cloned());
-        let mut firsts = vec![1usize];
-        for p in &shown {
-            firsts.push(firsts.last().copied().unwrap_or(1) + p.as_ref().map_or(0, Vec::len));
-        }
+        let mut system = self.system(&today);
+        kalino_base::instructions::append(&mut system, &kalino_base::instructions::current());
+        let mut msgs = vec![json!({"role": "system", "content": [{"type": "text", "text": system}]})];
+        let mut first = 1usize;
         let n = st.turns.len();
-        for i in st.dropped..images.len() {
+        for i in 0..=n {
+            let (img, views) = match st.turns.get(i) {
+                Some(t) => (t.overview.as_ref().unwrap_or(&t.image), t.parts.as_ref()),
+                None => (image, parts),
+            };
+            let start = first;
+            first += views.map_or(0, Vec::len);
+            if i < st.dropped { continue; }
             let picture = if i + 1 <= st.folded {
                 vec![json!({"type": "text", "text": COLLAPSED})]
             } else {
-                self.shown(st, &images[i], shown[i].as_ref(), firsts[i])
+                self.shown(&mut st.uids, &st.held, img, views, start)
             };
             if i == st.dropped {
                 let said_: String = words[1..=i.min(words.len() - 1)].iter().filter(|w| !w.is_empty()).cloned()
@@ -1341,7 +1381,9 @@ impl Shared {
         let mut begun = false;          // its first words or call told (set_begins)
         let cancelled = |shared: &Shared| shared.lock().cancelled.has(request);
         let reading = Reading::of(self, request);
-        let opened = api::Stream::under(&self.endpoint(), &Value::Object(body), &self.headers(), self.s.timeout, 0,
+        let payload = Value::Object(body);
+        let request_bytes = serde_json::to_vec(&payload).map_or(0, |b| b.len());
+        let opened = api::Stream::under(&self.endpoint(), &payload, &self.headers(), self.s.timeout, 0,
                                         reading.stop.as_ref());
         let mut stream = match opened {
             Ok(s) => s,
@@ -1364,7 +1406,8 @@ impl Shared {
             }
             Err(e) => {
                 if cancelled(self) {
-                    return Ok(Reply { text: String::new(), reasoning: String::new(), usage: Value::Null, finish: String::new() });
+                    return Ok(Reply { text: String::new(), reasoning: String::new(), usage: Value::Null,
+                                      finish: String::new(), request_bytes });
                 }
                 return Err(Failed::Link(e));
             }
@@ -1446,7 +1489,87 @@ impl Shared {
                 .ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
             reply = (if reply.is_empty() { String::new() } else { reply + "\n" }) + &tool_call_text(name, &args);
         }
-        Ok(Reply { text: reply, reasoning: reasoning.trim().to_string(), usage, finish })
+        Ok(Reply { text: reply, reasoning: reasoning.trim().to_string(), usage, finish, request_bytes })
+    }
+
+    fn effort_resolution(&self, think: bool) -> EffortResolution {
+        let req = if self.s.think == "off" {
+            "off"
+        } else if !self.s.effort.is_empty() {
+            self.s.effort.as_str()
+        } else {
+            self.s.think.as_str()
+        };
+        if !think {
+            EffortResolution::exact(req, "disabled")
+        } else if !self.s.effort.is_empty() {
+            EffortResolution::exact(req, &self.s.effort)
+        } else {
+            EffortResolution::exact(req, "enabled")
+        }
+    }
+
+    /// Zero-image text fast path directly against the user's configured self-hosted OpenAI-compatible endpoint:
+    /// 0 screenshots, 0 vision tokens, no tool declarations, and redacted request telemetry.
+    fn plan_text(&self, req: &TextPlanRequest) -> Result<TextPlanReply, Failed> {
+        let t0 = Instant::now();
+        let think = !req.effort.is_empty() && !matches!(req.effort.as_str(), "off" | "none");
+        let sys = if req.system.trim().is_empty() { TEXT_FAST_PATH_SYSTEM } else { req.system.trim() };
+        let messages = json!([
+            {"role": "system", "content": sys},
+            {"role": "user", "content": req.user_text()}
+        ]);
+        let mut body = Json::new();
+        body.insert("model".into(), json!(self.s.model));
+        body.insert("messages".into(), messages);
+        body.insert("max_tokens".into(), json!(if req.max_tokens > 0 { req.max_tokens } else { 1024 }));
+        body.insert("temperature".into(), json!(0.0));
+        let mut kwargs = self.template_kwargs(think);
+        if think {
+            kwargs["reasoning_effort"] = json!(req.effort);
+        } else if let Some(fields) = kwargs.as_object_mut() {
+            fields.remove("reasoning_effort");
+        }
+        body.insert("chat_template_kwargs".into(), kwargs);
+        self.budget(think, &mut body);
+        self.ollama(think, &mut body);
+        if think && self.s.server == OLLAMA {
+            body.insert("reasoning_effort".into(), json!(req.effort));
+        }
+        let payload = Value::Object(body);
+        let request_bytes = serde_json::to_vec(&payload).map_or(0, |b| b.len());
+        let d = api::post(&self.endpoint(), &payload, &self.headers(), self.s.timeout, 0).map_err(Failed::Link)?;
+        let took = t0.elapsed().as_secs_f64();
+        let choice = &d["choices"][0];
+        let text = choice["message"].get("content").filter(|c| py::truthy(c)).map(py::str_of).unwrap_or_default();
+        let stop = choice.get("finish_reason").filter(|c| py::truthy(c)).map(py::str_of).unwrap_or_default();
+        let model = d.get("model").and_then(Value::as_str).unwrap_or(&self.s.model).to_string();
+        let usage = d.get("usage").cloned().unwrap_or(Value::Null);
+        let req_eff = if req.effort.is_empty() { "off" } else { req.effort.as_str() };
+        let effort_res = if think {
+            EffortResolution::exact(req_eff, req_eff)
+        } else {
+            EffortResolution::exact(req_eff, "disabled")
+        };
+        let mut metrics = RequestMetrics {
+            request_bytes,
+            image_bytes: 0,
+            history_image_bytes: 0,
+            image_count: 0,
+            ttft_ms: None,
+            first_action_ms: None,
+            total_ms: ms_from_secs(took),
+            attempts: 1,
+            ..RequestMetrics::default()
+        };
+        metrics.apply_effort(&effort_res);
+        let c = self.call(&req.request, t0, &usage, &text, &stop, think);
+        {
+            let mut st = self.lock();
+            st.calls.push(c);
+            st.metrics.push(metrics.clone());
+        }
+        Ok(TextPlanReply { text, stop, model, metrics })
     }
 
     fn call(&self, request: &str, t0: Instant, usage: &Value, reply: &str, finish: &str, think: bool) -> Call {
@@ -1491,19 +1614,11 @@ impl Shared {
             Ok(Some(f)) => f,
             _ => return (None, Some(pixels)),
         };
-        if st.base <= self.fold(st, self.images(Some(&part_views(&found, 1, 1)))) {
+        if st.base <= self.fold(st, self.images(Some(found.len()))) {
             return (None, Some(pixels));
         }
-        let (w, h) = (pixels.width, pixels.height);
-        let mut next = canvas.clone();
-        for p in &found {
-            let (l, t, r, b) = p.r#box;
-            for y in t..b {
-                let at = (y * w + l) * 4;
-                next.pixels[at..(y * w + r) * 4].copy_from_slice(&pixels.pixels[at..(y * w + r) * 4]);
-            }
-        }
-        (Some(part_views(&found, w, h)), Some(next))
+        // Every differing pixel is covered by a lossless part. Outside them the frames are identical.
+        (Some(part_views(&found, pixels.width, pixels.height)), Some(pixels))
     }
 
     fn step(self: &Arc<Self>, req: &Plan) -> Result<Decision, Failed> {
@@ -1511,17 +1626,18 @@ impl Shared {
         let now = Heard::of(req);
         self.mark("picture");
         let image: Url = data_url(&req.observation).map_err(Failed::Picture)?.into();
-        let glanced = glance(&image).ok();
+        let (glanced, pixels) = if self.s.delta > 0.0 { glance_and_pixels(&image) } else { (glance(&image).ok(), None) };
         self.mark("pictured");
-        let pixels = if self.s.delta > 0.0 { pixels_of(&image).ok() } else { None };
-        let (mut messages, words, note, parts, canvas, shown, think, run, period_);
+        let (mut messages, words, note, parts, canvas, overview, shown, think, around);
         let told: String;               // the note, how the last action ran, when the screenshot was taken
         {
             let mut st = self.lock();
             if st.today.is_empty() {
                 st.today = screen_date(&req.observation);
             }
-            note = self.note(&st, &req.history, glanced.as_ref(), &req.unfinished);
+            let (warning, hush, repeated) = self.loop_info(&st, glanced.as_ref());
+            around = repeated;
+            note = self.note(&st, &req.history, warning, &req.unfinished);
             // kept with the turn before (accept): the conversation's first screenshot keeps none, and goes without
             told = st.turns.last().map_or(note.clone(), |t| {
                 let new = &req.history[t.seen.min(req.history.len())..];
@@ -1530,22 +1646,26 @@ impl Shared {
             });
             words = self.layout(&st, Some(&now));
             self.trim(&mut st, false);
-            run = self.run(&st);
-            let (p, rounds) = if self.came_back(&st, glanced.as_ref()) { period(&run) } else { (0, 0) };
-            period_ = p;
-            self.hush(&mut st, p * rounds);
+            self.hush(&mut st, hush);
             (parts, canvas) = self.parts(&st, pixels);
-            messages = self.messages(&mut st, &image, &words, &told, parts.as_ref(), &now);
+            overview = canvas.as_ref().filter(|_| self.s.delta_whole > 0 && parts.as_ref().is_some_and(|p| !p.is_empty()))
+                .map(|f| shrunk_frame(&image, f, self.s.delta_whole).map(Url::from).unwrap_or_else(|_| image.clone()));
+            messages = self.messages(&mut st, overview.as_ref().unwrap_or(&image), &words, &told, parts.as_ref(), &now);
             st.latest = if parts.is_none() { image.clone() } else { Url::default() };
-            shown = st.turns.iter().filter_map(|t| t.parts.clone()).flatten().chain(parts.clone().unwrap_or_default())
-                .collect::<Vec<View>>();
+            shown = st.turns.iter().filter_map(|t| t.parts.as_ref()).chain(parts.as_ref())
+                .flatten().map(|p| p.2).collect::<Vec<_>>();
             think = self.thinks(&st, &now, &note, &image);
         }
         let mut think = think;
         self.mark("sent");
-        let mut t0 = Instant::now();
+        let step_t0 = Instant::now();
+        let mut t0 = step_t0;
+        let mut attempts: u32 = 1;
+        let mut total_request_bytes: usize = 0;
+        let mut first_ttft: Option<u64> = None;
         let mut got = match self.post(&messages, &req.request, think, true, 0.0) {
             Err(e @ Failed::Endpoint(_)) if window_of(&e.to_string()) > 0 => {
+                attempts += 1;
                 let window = window_of(&e.to_string());
                 {
                     let mut st = self.lock();
@@ -1554,24 +1674,29 @@ impl Shared {
                     // Laid out again from the turns as they are now: a reply accepted meanwhile has a turn, and words,
                     // of its own.
                     let words = self.layout(&st, Some(&now));
-                    messages = self.messages(&mut st, &image, &words, &told, parts.as_ref(), &now);
+                    messages = self.messages(&mut st, overview.as_ref().unwrap_or(&image), &words, &told, parts.as_ref(), &now);
                 }
                 self.post(&messages, &req.request, think, true, 0.0)?
             }
             other => other?,
         };
+        total_request_bytes += got.request_bytes;
         self.mark("read");
-        let around = if period_ > 0 { run[run.len() - period_].clone() } else { String::new() };
         let mut asked: HashSet<&'static str> = HashSet::new();
         while !self.lock().cancelled.has(&req.request) {
             let Some(why) = self.amiss(&got.text, &got.finish, think, &around, partial).into_iter()
                 .find(|w| !asked.contains(w)) else { break };
             asked.insert(why);
             let c = self.call(&req.request, t0, &got.usage, &got.text, why, think);
+            if first_ttft.is_none() {
+                first_ttft = opt_ms_from_secs(c.first);
+            }
             self.lock().calls.push(c);
             t0 = Instant::now();
+            attempts += 1;
             think = think_again(why).unwrap_or(think || self.s.think == "auto");
             got = self.post(&messages, &req.request, think, true, if think_again(why).is_some() { 0.0 } else { SAMPLED })?;
+            total_request_bytes += got.request_bytes;
             self.mark("read");
         }
         let (line, calls) = parse_calls(&got.text);
@@ -1580,14 +1705,43 @@ impl Shared {
             format!("<think>\n{}\n</think>\n\n{}", got.reasoning, got.text) };
         let gone = self.lock().cancelled.has(&req.request);
         let mut c = self.call(&req.request, t0, &got.usage, &full, if gone { "cancelled" } else { &got.finish }, think);
+        if first_ttft.is_none() {
+            first_ttft = opt_ms_from_secs(c.first);
+        }
         c.parts = parts.as_ref().map_or(-1, |p| p.len() as i64);
-        self.lock().calls.push(c);
+        let tail_len = if self.s.dialect == "qwen4" && messages.last().is_some_and(|m| m["role"] == "user")
+            && messages.len() >= 2 && messages[messages.len() - 2]["role"] == "tool"
+        {
+            2
+        } else {
+            1
+        };
+        let (image_bytes, history_image_bytes, image_count) = measure_with_current_tail(&messages, tail_len);
+        let mut metrics = RequestMetrics {
+            request_bytes: total_request_bytes,
+            image_bytes,
+            history_image_bytes,
+            image_count,
+            ttft_ms: first_ttft,
+            first_action_ms: None,
+            total_ms: ms_from_secs(step_t0.elapsed().as_secs_f64()),
+            attempts,
+            ..RequestMetrics::default()
+        };
+        metrics.apply_effort(&self.effort_resolution(think));
+        {
+            let mut st = self.lock();
+            st.calls.push(c);
+            st.metrics.push(metrics);
+        }
         let s = &req.observation.screen;
-        let d = to_decision(&line, &on_screen(calls.clone(), &shown), s.width.f(), s.height.f(), &words_of(&got.text))?;
+        let called = !calls.is_empty();
+        let mapped = map_points(calls, |i| shown.get(i).copied());
+        let d = to_decision(&line, &mapped, s.width.f(), s.height.f(), &words_of(&got.text))?;
         let mut st = self.lock();
         if !st.cancelled.has(&req.request) && !only_waits(req, &d) {
-            let turn = Turn { image, reply: got.text, reasoning: got.reasoning, words: now, seen: req.history.len(),
-                              called: !calls.is_empty(), ended: d.kind != "act", parts, glance: glanced,
+            let turn = Turn { image, overview, reply: got.text, reasoning: got.reasoning, words: now, seen: req.history.len(),
+                              called, ended: d.kind != "act", parts, glance: glanced,
                               ..Turn::default() };
             st.pending.insert(req.request.clone(), (turn, told, canvas));
         }
@@ -1601,6 +1755,7 @@ impl Shared {
         let from = st.released;
         for t in st.turns[from.min(upto)..upto].iter_mut() {
             t.image = Url::default();
+            t.overview = None;
             if let Some(parts) = t.parts.as_mut() {
                 for p in parts.iter_mut() {
                     p.1 = String::new();           // its picture goes: clear() would keep the memory it took
@@ -1633,9 +1788,7 @@ impl Shared {
             None => vec![t.image.clone()],
             Some(parts) => {
                 let mut out: Vec<Url> = parts.iter().map(|p| p.1.as_str().into()).collect();
-                if !parts.is_empty() && self.s.delta_whole > 0 {
-                    out.push(shrunk(&t.image, self.s.delta_whole).unwrap_or_default().into());
-                }
+                out.extend(t.overview.iter().cloned());
                 out
             }
         }
@@ -1758,12 +1911,11 @@ impl Planner for VLMPlanner {
             if st.today.is_empty() {
                 st.today = screen_date(&req.observation);
             }
-            let note = me.note(&st, &req.history, glanced.as_ref(), &req.unfinished);
+            let (warning, hush, _) = me.loop_info(&st, glanced.as_ref());
+            let note = me.note(&st, &req.history, warning, &req.unfinished);
             let words = me.layout(&st, Some(&now));
             me.trim(&mut st, false);
-            let run = me.run(&st);
-            let (p, rounds) = if me.came_back(&st, glanced.as_ref()) { period(&run) } else { (0, 0) };
-            me.hush(&mut st, p * rounds);
+            me.hush(&mut st, hush);
             me.messages(&mut st, &image, &words, &note, None, &now)
         };
         me.read_in(messages);
@@ -1906,6 +2058,25 @@ impl Planner for VLMPlanner {
     /// Its replies always come in pieces (request's stream).
     fn in_pieces(&self) -> bool {
         true
+    }
+
+    fn plan_text(&self, req: &TextPlanRequest) -> Result<TextPlanReply, Failed> {
+        let mut request = req.clone();
+        if request.system.trim().is_empty() { request.system = TEXT_FAST_PATH_SYSTEM.into(); }
+        kalino_base::instructions::append(&mut request.system, &kalino_base::instructions::current());
+        self.shared.plan_text(&request)
+    }
+
+    fn plan_background(&self, req: &TextPlanRequest) -> Result<TextPlanReply, Failed> {
+        self.shared.plan_text(req)
+    }
+
+    fn last_metrics(&self) -> Option<RequestMetrics> {
+        self.shared.lock().metrics.last().cloned()
+    }
+
+    fn metrics_history(&self) -> Vec<RequestMetrics> {
+        self.shared.lock().metrics.clone()
     }
 }
 

@@ -2,6 +2,35 @@ use kalino::{cli, providers};
 use std::path::Path;
 
 #[test]
+fn start_screenshot_width_is_overridable() {
+    for (width, expected) in [(None, 1280), (Some("0"), 0), (Some("1600"), 1600)] {
+        let mut args = vec!["start".into()];
+        if let Some(width) = width {
+            args.extend(["--picture-width".into(), width.into()]);
+        }
+        let cli::Read::Run(_, ns) = cli::read_for(&args, Path::new(".")) else { panic!("{args:?}") };
+        assert_eq!(cli::asked(&ns).session.picture_width, expected);
+    }
+}
+
+#[test]
+fn beta_cli_modes_and_private_doctor_json() {
+    for cmd in ["start","live"] {
+        let cli::Read::Run(_, ns)=cli::read_for(&[cmd.into(),"--no-shots".into(),"--mode".into(),"dictation".into()],Path::new(".")) else{panic!("invalid session flags")};
+        let o=if cmd=="start"{cli::asked(&ns).session}else{cli::options(&ns)};
+        assert!(o.no_shots);
+        assert_eq!(o.mode,kalino_base::protocol::InteractionMode::Dictation);
+    }
+    let output=std::process::Command::new(env!("CARGO_BIN_EXE_skyvox")).args(["doctor","--json"]).output().unwrap();
+    assert!(output.status.success());
+    let result:serde_json::Value=serde_json::from_slice(&output.stdout).unwrap();
+    for name in ["config","data","model","credentials","chatgpt_oauth","voice","cua","agent"] {
+        assert!(result["checks"].as_array().unwrap().iter().any(|c|c["name"]==name && c["ok"].is_boolean()&&c["message"].is_string()));
+    }
+    assert!(!result.to_string().contains("access_token"));
+}
+
+#[test]
 fn both_readmes_use_launchable_speech_profiles() {
     let store = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/skyvox-no-saved-profile.json");
     for readme in [include_str!("../../../README.md"), include_str!("../../../README_ZH.md")] {

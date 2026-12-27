@@ -124,10 +124,16 @@ pub fn planner_for(kind: &str, cfg: &Cfg, session: &Options, machine: Machine) -
         return hosted(Arc::new(NoModel { how: own::system_of(&machine.platform).pick.to_string() }), "NoModel");
     }
     let spoken = spoken_to(session);
-    let think = if session.no_thinking { "off".to_string() } else { session.think.clone() };
+    let selected = session.reasoning.as_deref().or_else(|| cfg.get("reasoning").and_then(Value::as_str));
+    let think = if session.no_thinking || matches!(selected, Some("none" | "off")) {
+        "off".to_string()
+    } else if selected.is_some() && session.think == "off" && session.reasoning.is_none() {
+        "on".to_string()
+    } else { session.think.clone() };
+    let effort = selected.filter(|r| kalino_models::reply::EFFORTS.contains(r)).unwrap_or(&session.effort);
     let alongside = spoken && !session.wait_final && matches!(session.early.as_str(), "probe" | "model");
     let runs_on = crate::providers::runs_on(kind, cfg, &store).map_err(fails)?;
-    let settings = Hosted { think: think.clone(), effort: session.effort.clone(), max_calls: session.max_calls as usize,
+    let settings = Hosted { think: think.clone(), effort: effort.into(), max_calls: session.max_calls as usize,
                             spoken, alongside, machine: machine.clone(), runs_on: runs_on.clone(), ..Hosted::default() };
     let chat = Hosted { act: true, ..settings.clone() };
     let format = || kalino_planner::chatgpt::ChatGPT::new(session.act_most.max(1) as usize);
@@ -174,7 +180,7 @@ pub fn planner_for(kind: &str, cfg: &Cfg, session: &Options, machine: Machine) -
     let backend = kalino_models::server::server_kind(&url, &key, 5.0);   // some take every picture in every request
     let resend = session.resend_images || kalino_models::server::RESENDS.contains(&backend);
     let s = Settings {
-        key, think, effort: session.effort.clone(),
+        key, think, effort: effort.into(),
         recheck: session.recheck, think_switch: session.think_switch.clone(), think_cap: session.think_cap,
         batch: session.batch, terse: session.terse, quiet: session.quiet, bare: session.bare,
         server_continues: session.server_continues, dialect: qwen_dialect(session, &model),
@@ -446,7 +452,7 @@ pub fn live(mut o: Options) -> i32 {
     // were measured with), whether the agent gives what the computer plays, and the token its microphone takes
     let (desk, machine, played, mic_token): (Arc<dyn Desktop>, Machine, bool, String) = if !o.computer.is_empty() {
         let token = token_in(&o.computer_token_file).unwrap_or_default();
-        let desk = match AgentDesktop::new(&o.computer, &out.join("shots"), Reach {
+        let desk = match AgentDesktop::with_privacy(&o.computer, &out.join("shots"), o.no_shots, Reach {
             token: token.clone(), jpeg: o.jpeg, width: o.picture_width as u32, here: o.here, ..Reach::default()
         }) {
             Ok(d) => d,
@@ -482,7 +488,7 @@ pub fn live(mut o: Options) -> i32 {
                 Err(e) => return fail(format!("{}: {e}", o.agent_token_file)),
             }
         };
-        match OSWorldDesktop::new(&o.desktop, &out.join("shots"), Guest {
+        match OSWorldDesktop::with_privacy(&o.desktop, &out.join("shots"), o.no_shots, Guest {
             after: Duration::from_secs_f64(o.after.max(0.0)), agent: o.agent.clone(), agent_token: token.clone(),
             settle: o.settle, jpeg: o.jpeg, width: o.picture_width as u32, ..Guest::default()
         }) {
@@ -504,6 +510,13 @@ pub fn live(mut o: Options) -> i32 {
         Map::from_iter([("url".to_string(), json!(o.model_url)), ("key".to_string(), json!(key)),
                         ("model".to_string(), json!(model))])
     };
+    let mut first = first;
+    if !kind.is_empty() && kind != "chatgpt" {
+        match saved(&kind, &store) {
+            Ok(cfg) => if let Some(level) = cfg.get("reasoning") { first.insert("reasoning".into(), level.clone()); },
+            Err(e) => return fail(e.0),
+        }
+    }
     let first = if o.pick_model { (String::new(), Cfg::new()) } else { (kind.clone(), first) };   // the menu picks
     let made = match planner_for(&first.0, &first.1, &o, machine.clone()) {
         Ok(m) => m,
@@ -549,7 +562,7 @@ fn started(begun: Begun) -> i32 {
     let Begun { mut session, agent, kind, cfg, voice, ears } = begun;
     let out = PathBuf::from(&session.out);
     let token = token_in(&session.computer_token_file).unwrap_or_default();
-    let desk = match AgentDesktop::new(&session.computer, &out.join("shots"), Reach {
+    let desk = match AgentDesktop::with_privacy(&session.computer, &out.join("shots"), session.no_shots, Reach {
         token: token.clone(), jpeg: session.jpeg, width: session.picture_width as u32, here: session.here,
         ..Reach::default()
     }) {
@@ -601,7 +614,9 @@ fn started(begun: Begun) -> i32 {
             return 2;
         }
     };
-    if ready(&kind, &cfg, voice, agent.hears(), &session.text).is_err() {
+    if session.mode==kalino_base::protocol::InteractionMode::Dictation {
+        say("听写已就绪，请将焦点放在要输入的文本框中。");
+    } else if ready(&kind, &cfg, voice, agent.hears(), &session.text).is_err() {
         return 2;
     }
     let model = session.model.clone();
@@ -670,7 +685,7 @@ fn run(r: Run) -> i32 {
     let mut effective = r.first.1.clone();
     effective.extend(inference_overrides(o));
     let mut live = match Live::new(r.desk.clone(), r.made.planner.clone(), Box::new(Core::new(LIVE_SESSION, config, None)),
-                                   &r.out.join("trace.jsonl"), Setup { look: o.look, enter: typed, view, watcher, prefill,
+                                   &r.out.join("trace.jsonl"), Setup { mode:o.mode, look: o.look, enter: typed, view, watcher, prefill,
                                                                        hold_by_ear, stream_acts: o.stream_acts,
                                                                        local: r.machine.local, cua: r.machine.cua,
                                                                        mcp: r.mcp.is_some(), mcp_client: r.mcp.clone(),
@@ -682,6 +697,12 @@ fn run(r: Run) -> i32 {
             return 2;
         }
     };
+    if let Some(agent) = &r.agent {
+        if let Some(mode) = agent.health().get("diagnostics").and_then(|d| d.get("interaction_mode"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok()) {
+            live.set_initial_ui_mode(mode);
+        }
+    }
     if let Some(why) = &r.unopened {
         live.s.log(Who::RUNTIME, &format!("microphone failed: {why}"), false, &[]);
     }
@@ -857,7 +878,12 @@ fn beside(r: &Run, live: &Live, terminal: &Arc<Terminal>, made: &Arc<Mutex<Vec<M
         Ok(m) => {
             let (runtime, history) = (live.s.clone(), made.clone());
             let input = live.s.clone();
-            m.on(r.desk.clone()).input(move |e| input.inbox(e)).inference(inference_overrides(o), move |p| runtime.use_preferences(p), move || {
+            let background = live.s.clone();
+            let tuning = live.s.clone();
+            m.on(r.desk.clone()).input(move |e| input.inbox(e))
+                .background(move |p, name| background.use_background_planner(p, name))
+                .background_reasoning(move |level| tuning.use_background_reasoning(level))
+                .inference(inference_overrides(o), move |p| runtime.use_preferences(p), move || {
                 for m in history.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                     if m.name == "ChatGPTPlanner" { m.planner.disconnect(); }
                 }

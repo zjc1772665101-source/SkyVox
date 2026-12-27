@@ -19,8 +19,9 @@
 
 use crate::protocol::{Json, Observation};
 use crate::py;
-use kalino_agent_core::frame::Frame;
-use kalino_agent_core::{picture, wire};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use kalino_agent_core::frame::{changed_tiles, render_rows, Frame};
+use kalino_agent_core::picture;
 use serde_json::Value;
 use std::path::Path;
 
@@ -42,6 +43,7 @@ pub type Bounds = (usize, usize, usize, usize);
 
 /// An observation's picture as a data URL, its type told by the file's suffix (.jpg for JPEG, else PNG).
 pub fn data_url(obs: &Observation) -> Result<String, String> {
+    if obs.image.starts_with("data:image/") { return Ok(obs.image.clone()); }
     if obs.image.is_empty() {
         return Err(format!("observation {} carries no screen picture", obs.obs_id));
     }
@@ -49,7 +51,25 @@ pub fn data_url(obs: &Observation) -> Result<String, String> {
     let suffix = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let kind = if suffix == "jpg" || suffix == "jpeg" { "jpeg" } else { "png" };
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", obs.image))?;
-    Ok(format!("data:image/{kind};base64,{}", wire::base64(&bytes)))
+    Ok(image_url(kind, &bytes))
+}
+
+fn image_url(kind: &str, bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut url = String::with_capacity(24 + bytes.len().div_ceil(3) * 4);
+    write!(url, "data:image/{kind};base64,").unwrap();
+    STANDARD.encode_string(bytes, &mut url);
+    url
+}
+
+pub fn observation_image(shots: Option<&Path>, id: &str, bytes: &[u8]) -> std::io::Result<String> {
+    let jpeg = bytes.starts_with(&[0xff,0xd8]);
+    if let Some(folder) = shots {
+        let path = folder.join(format!("{id}.{}", if jpeg {"jpg"} else {"png"}));
+        std::fs::write(&path, bytes)?;
+        return Ok(path.display().to_string());
+    }
+    Ok(image_url(if jpeg { "jpeg" } else { "png" }, bytes))
 }
 
 /// Width and height of a PNG or a JPEG, from its header.
@@ -85,6 +105,10 @@ pub struct Part {
 /// alphabet are passed over.
 pub fn bytes_of(url: &str) -> Vec<u8> {
     let text = url.split_once(',').map_or("", |(_, b)| b);
+    // Decode regular screenshots in blocks. Preserve the permissive legacy path for noncanonical input.
+    if let Ok(bytes) = STANDARD.decode(text) {
+        return bytes;
+    }
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let (mut acc, mut bits) = (0u32, 0);
     for c in text.bytes() {
@@ -178,20 +202,40 @@ pub fn glance(picture: &str) -> Result<Grey, String> {
     } else {
         std::fs::read(picture).map_err(|e| format!("{picture}: {e}"))?
     };
-    let grey = if picture::format_of(&raw) == "jpeg" {
-        let (w, h) = picture_size(&raw).map(|(w, h)| (w as usize, h as usize))?;
+    glance_bytes(&raw, None)
+}
+
+/// Delta planning needs both representations. A JPEG's draft luma is deliberately decoded
+/// separately from its full pixels. For PNG/WebP a single decode serves both.
+pub fn glance_and_pixels(url: &str) -> (Option<Grey>, Option<Frame>) {
+    let raw = bytes_of(url);
+    let frame = decode(&raw).ok();
+    let grey = glance_bytes(&raw, frame.as_ref()).ok();
+    (grey, frame)
+}
+
+fn glance_bytes(raw: &[u8], decoded: Option<&Frame>) -> Result<Grey, String> {
+    let (sw, sh, pixels, (width, height)) = if picture::format_of(raw) == "jpeg" {
+        let (w, h) = picture_size(raw).map(|(w, h)| (w as usize, h as usize))?;
         let want = ((w / GLANCE).max(1), (h / GLANCE).max(1));
         let draft = [(8, zune_core::options::JpegScale::Eighth), (4, zune_core::options::JpegScale::Quarter),
             (2, zune_core::options::JpegScale::Half)];
         let scale = draft.into_iter().find(|(n, _)| (w / want.0).min(h / want.1) >= *n).map(|(_, s)| s);
-        let (sw, sh, pixels) = jpeg(&raw, zune_core::colorspace::ColorSpace::Luma, scale)?;
-        resize(&Grey { width: sw, height: sh, pixels }.try_into()?, want.0, want.1, Filter::Bicubic)?.into()
+        let (sw, sh, pixels) = jpeg(raw, zune_core::colorspace::ColorSpace::Luma, scale)?;
+        (sw, sh, pixels, want)
     } else {
-        let f = decode(&raw)?;
-        let grey = Grey { width: f.width, height: f.height, pixels: f.pixels.chunks_exact(4).map(luma).collect() };
-        resize(&grey.try_into()?, (f.width / GLANCE).max(1), (f.height / GLANCE).max(1), Filter::Bicubic)?.into()
+        let owned;
+        let f = match decoded {
+            Some(f) => f,
+            None => { owned = decode(raw)?; &owned }
+        };
+        (f.width, f.height, f.pixels.chunks_exact(4).map(luma).collect(),
+         ((f.width / GLANCE).max(1), (f.height / GLANCE).max(1)))
     };
-    Ok(grey)
+    let pixels = if (sw, sh) == (width, height) { pixels } else {
+        resample::<1>(&pixels, sw, sh, width, height, Filter::Bicubic)
+    };
+    Ok(Grey { width, height, pixels })
 }
 
 /// A BGRA pixel's grey, as Pillow's convert("L") weighs red, green and blue (ITU-R 601-2, in sixteen bits).
@@ -222,11 +266,11 @@ pub fn jpeg_bytes(pixels: &Frame) -> Result<Vec<u8>, String> {
 
 /// A picture as a PNG data URL: lossless, so the part shows exactly the pixels it was cut from.
 pub fn png_url(pixels: &Frame) -> Result<String, String> {
-    Ok(format!("data:image/png;base64,{}", wire::base64(&png_bytes(pixels)?)))
+    Ok(image_url("png", &png_bytes(pixels)?))
 }
 
 fn jpeg_url(pixels: &Frame) -> Result<String, String> {
-    Ok(format!("data:image/jpeg;base64,{}", wire::base64(&jpeg_bytes(pixels)?)))
+    Ok(image_url("jpeg", &jpeg_bytes(pixels)?))
 }
 
 /// A picture (data URL) shrunk to `width` pixels wide as a JPEG data URL, resampled as Qwen's processor does (Pillow's
@@ -234,17 +278,20 @@ fn jpeg_url(pixels: &Frame) -> Result<String, String> {
 /// wider than `width` comes back as it is.
 pub fn shrunk(url: &str, width: usize) -> Result<String, String> {
     let raw = bytes_of(url);
-    let w = match picture_size(&raw) {
-        Ok((w, _)) => w as usize,
-        Err(_) => decode(&raw)?.width,
-    };
-    if w <= width {
+    if picture_size(&raw).is_ok_and(|(w, _)| w as usize <= width) {
         return Ok(url.to_string());
     }
-    let f = decode(&raw)?;
+    shrunk_frame(url, &decode(&raw)?, width)
+}
+
+/// As `shrunk`, reusing a screen already decoded for tile comparison.
+pub fn shrunk_frame(url: &str, f: &Frame, width: usize) -> Result<String, String> {
+    if f.width <= width {
+        return Ok(url.to_string());
+    }
     // At least a row: a picture far wider than high rounds to none, which Pillow refuses (Python's raises).
     let height = ((f.height as f64 * width as f64 / f.width as f64).round_ties_even() as usize).max(1);
-    jpeg_url(&resize(&f, width, height, Filter::Bicubic)?)
+    jpeg_url(&resize(f, width, height, Filter::Bicubic)?)
 }
 
 /// Part of a picture (data URL; `area`: left, top, right, bottom in its pixels, black where it runs past the picture)
@@ -267,6 +314,13 @@ pub fn crop(f: &Frame, (l, t, r, b): (i64, i64, i64, i64)) -> Result<Frame, Stri
         return Err(format!("an empty box ({l}, {t}, {r}, {b})"));
     }
     let (w, h) = ((r - l) as usize, (b - t) as usize);
+    if l >= 0 && t >= 0 && r <= f.width as i64 && b <= f.height as i64 {
+        let mut out = Vec::with_capacity(w * h * 4);
+        for y in t..b {
+            out.extend_from_slice(&f.row(y as usize)[l as usize * 4..r as usize * 4]);
+        }
+        return Frame::new(w, h, out);
+    }
     let mut out = vec![0u8; w * h * 4];
     out.chunks_exact_mut(4).for_each(|p| p[3] = 255);
     let (x0, x1) = (l.max(0), r.min(f.width as i64));
@@ -306,17 +360,8 @@ pub fn changed(before: &Frame, after: &Frame) -> Grid {
         return Grid { columns, rows, cells: vec![true; columns * rows] };
     }
     let mut cells = vec![false; columns * rows];
-    for y in 0..after.height {
-        let (a, b) = (before.row(y), after.row(y));
-        if a == b {
-            continue;
-        }
-        for x in 0..columns {
-            let (x0, x1) = (x * TILE * 4, ((x + 1) * TILE).min(after.width) * 4);
-            if a[x0..x1] != b[x0..x1] {
-                cells[y / TILE * columns + x] = true;
-            }
-        }
+    for tile in changed_tiles(before, after, after.whole()) {
+        cells[tile] = true;
     }
     Grid { columns, rows, cells }
 }
@@ -624,43 +669,53 @@ pub fn resize(f: &Frame, width: usize, height: usize, filter: Filter) -> Result<
     if (width, height) == (f.width, f.height) {
         return Ok(f.clone());
     }
-    let down = coefficients(f.height, height, filter);
-    let first = down[0].0;
-    let last = down.last().map_or(f.height, |(y, k)| y + k.len());
-    let mut src = f.clone();
-    let mut shift = 0;
-    if width != f.width {
-        let across = coefficients(f.width, width, filter);
-        let mut out = Vec::with_capacity(width * (last - first) * 4);
-        for y in first..last {
-            let row = f.row(y);
-            for (xmin, k) in &across {
-                let mut ss = [1i32 << (PRECISION_BITS - 1); 3];
-                for (x, c) in k.iter().enumerate() {
-                    let p = &row[(xmin + x) * 4..];
-                    ss.iter_mut().zip(p).for_each(|(s, v)| *s += *v as i32 * c);
-                }
-                out.extend_from_slice(&[clip8(ss[0]), clip8(ss[1]), clip8(ss[2]), 255]);
+    Frame::new(width, height, resample::<4>(&f.pixels, f.width, f.height, width, height, filter))
+}
+
+/// Same fixed-point kernel for luma and BGRA. Clip between passes, as Pillow does.
+fn resample<const N: usize>(pixels: &[u8], sw: usize, sh: usize, width: usize, height: usize, filter: Filter) -> Vec<u8> {
+    let stride = width * N;
+    let horizontal;
+    let src = if width == sw {
+        pixels
+    } else {
+        let across = coefficients(sw, width, filter);
+        let mut buf = vec![0; stride * sh];
+        render_rows(&mut buf, stride, |y, dst| {
+            let row = &pixels[y * sw * N..(y + 1) * sw * N];
+            for (px, (start, k)) in dst.chunks_exact_mut(N).zip(&across) {
+                convolve::<N>(px, &row[start * N..], N, k);
             }
+        });
+        if height == sh { return buf; }
+        horizontal = buf;
+        &horizontal
+    };
+    let down = coefficients(sh, height, filter);
+    let mut out = vec![0; stride * height];
+    render_rows(&mut out, stride, |y, dst| {
+        let (start, k) = &down[y];
+        let rows = &src[start * stride..];
+        for (x, px) in dst.chunks_exact_mut(N).enumerate() {
+            convolve::<N>(px, &rows[x * N..], stride, k);
         }
-        src = Frame::new(width, last - first, out)?;
-        shift = first;
-    }
-    if height == f.height {
-        return Ok(src);
-    }
-    let mut out = Vec::with_capacity(src.width * height * 4);
-    for (ymin, k) in &down {
-        for x in 0..src.width {
-            let mut ss = [1i32 << (PRECISION_BITS - 1); 3];
-            for (y, c) in k.iter().enumerate() {
-                let p = &src.row(ymin - shift + y)[x * 4..];
-                ss.iter_mut().zip(p).for_each(|(s, v)| *s += *v as i32 * c);
-            }
-            out.extend_from_slice(&[clip8(ss[0]), clip8(ss[1]), clip8(ss[2]), 255]);
+    });
+    out
+}
+
+#[inline]
+fn convolve<const N: usize>(dst: &mut [u8], src: &[u8], step: usize, weights: &[i32]) {
+    let mut sums = [1i32 << (PRECISION_BITS - 1); N];
+    for (i, &weight) in weights.iter().enumerate() {
+        let p = &src[i * step..][..N];
+        for c in 0..N.min(3) {
+            sums[c] += p[c] as i32 * weight;
         }
     }
-    Frame::new(src.width, height, out)
+    for c in 0..N.min(3) {
+        dst[c] = clip8(sums[c]);
+    }
+    if N == 4 { dst[3] = 255; }
 }
 
 /// A grey picture as a Frame of grey pixels, and back: resized the same way, each channel on its own.

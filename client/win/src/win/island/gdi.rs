@@ -3,14 +3,16 @@
 //! Devault micro-ASCII particle perimeter clouds, and `paint.rs` GDI text.
 
 use super::surface::{IslandSurface, RenderContext};
-use crate::canvas::{circle, fill, tint_alpha, Rgb};
+use crate::canvas::{circle, fill, over, tint_alpha, Rgb};
+use crate::island::tokens::glass;
 use crate::hotkey::HotkeyAction;
+use crate::settings::UiSkin;
 use crate::island::ascii::{
     dormant_stardust, ParticleRim, hotkey_badge, lerp_rgb, rebrand, segment_label,
     toggle_badge, ShellPalette, BRAND_NAME, BRAND_UPPER,
 };
 use crate::island::hub::{
-    guard_description, hotkey_label, talk_hint, HubLayout, HubPage, SettingsLayout,
+    guard_description, hint_for_hit, hotkey_label, talk_hint, HubLayout, HubPage, SettingsLayout,
 };
 use crate::island::tokens::{
     capsule_radius, ACCENT_DANGER, ACCENT_EMBER, ACCENT_EMBER_GLOW, ACCENT_LISTEN, ACCENT_NEBULA,
@@ -19,9 +21,9 @@ use crate::island::tokens::{
 };
 use crate::island::{
     button_rects, stop_button_rects, truncate_tail, ApprovalLayout, IslandMode, RectF, ReplyLayout,
+    UpgradedHit,
 };
 use crate::lang;
-use crate::motion::MouseGuard;
 use crate::win::paint::lettered;
 use crate::win::screen::Dib;
 
@@ -68,13 +70,68 @@ fn paint_particle_rim(
     }
 }
 
+/// Solve the superellipse once per scanline. Only the outermost pixels need a rim.
+fn glass_shell(px: &mut [u8], w: i32, h: i32, cap: RectF, s: f64, master: f64) {
+    let (x0, y0, width, height) = (k(cap.x, s), k(cap.y, s), k(cap.w, s), k(cap.h, s));
+    if width <= 0 || height <= 0 { return; }
+    let limit = cap.w.min(cap.h) * 0.5;
+    let radius = glass::capsule_radius(cap.h).min(limit);
+    let n = glass::corner_exponent(radius, limit);
+    let r = (radius * s).min(width.min(height) as f64 * 0.5);
+    let stops = if cap.h >= 88.0 { &glass::PANEL_TINT[..] } else { &glass::PILL_TINT[..] };
+    for y in (-y0).max(0)..height.min(h - y0) {
+        let v = (y as f64 + 0.5) / height as f64;
+        let i = stops.partition_point(|p| p.0 <= v);
+        let (a, c0, alpha0) = stops[i - 1];
+        let (b, c1, alpha1) = stops[i];
+        let t = (v - a) / (b - a);
+        let rgb = lerp_rgb(c0, c1, t);
+        let alpha = if cap.h <= 14.0 { 0.44 } else { alpha0 + (alpha1 - alpha0) * t };
+        let edge_y = y.min(height - 1 - y) as f64 + 0.5;
+        let inset = if edge_y < r {
+            r * (1.0 - (1.0 - (1.0 - edge_y / r).powf(n)).powf(1.0 / n))
+        } else { 0.0 };
+        let start = inset.floor() as i32;
+        for x in start.max(-x0)..(width - start).min(w - x0) {
+            let o = (((y0 + y) * w + x0 + x) * 4) as usize;
+            let edge = (x.min(width - 1 - x) as f64 + 0.5 - inset).min(edge_y);
+            let coverage = (edge + 0.5).clamp(0.0, 1.0) * master;
+            over(px, o, rgb, alpha * coverage);
+            if edge < s + 0.5 {
+                let diagonal = ((x as f64 + 0.5) / width as f64 + v - 1.0).abs();
+                let glint = (0.04 + 0.64 * diagonal.powi(3)) * (s + 0.5 - edge).min(1.0);
+                over(px, o, (255, 255, 255), glint * coverage);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn software_glass_keeps_the_edge_clear_and_pixels_premultiplied() {
+    let mut pixels = vec![0; 240 * 180 * 4];
+    let cap = RectF { x: 0.0, y: 0.0, w: 160.0, h: 120.0 };
+    glass_shell(&mut pixels, 240, 180, cap, 1.5, 1.0);
+    let alpha = |x: usize, y: usize| pixels[4 * (y * 240 + x) + 3];
+    assert_eq!(alpha(0, 0), 0);
+    assert!(alpha(120, 5) > alpha(120, 100));
+    assert!(alpha(120, 100) > alpha(120, 177));
+    assert!(alpha(120, 177) < 72);
+    assert!(pixels.chunks_exact(4).all(|p| p[..3].iter().all(|&c| c <= p[3])));
+}
+
 impl IslandSurface for GdiSurface {
     fn paint(&mut self, dib: &Dib, ctx: &RenderContext<'_>) -> Result<(), String> {
         let px = dib.pixels();
         px.fill(0);
         let (w, h, s) = (dib.w, dib.h, ctx.scale);
         let cap = ctx.stage.capsule_local;
-        let rad = capsule_radius(cap.h);
+        let is_glass = ctx.hub_snap.skin == UiSkin::LiquidGlass;
+        let rad = if is_glass {
+            crate::island::tokens::glass::capsule_radius(cap.h)
+        } else {
+            capsule_radius(cap.h)
+        };
         let master = ctx.master_alpha;
 
         // Soft ambient shadows (3 representative layers in software fallback for speed)
@@ -91,7 +148,7 @@ impl IslandSurface for GdiSurface {
                 ),
                 k(rad + spread * 0.5, s),
                 BLACK,
-                a * master,
+                a * master * if is_glass { 0.4 } else { 1.0 },
             );
         }
 
@@ -102,28 +159,28 @@ impl IslandSurface for GdiSurface {
             | IslandMode::Listening { connected, .. } => *connected,
             _ => true,
         };
-        let bg_a = if online {
-            BG_ALPHA_ONLINE
+        if is_glass {
+            glass_shell(px, w, h, cap, s, master);
         } else {
-            BG_ALPHA_OFFLINE
-        } * master;
-        fill(
-            px,
-            w,
-            h,
-            (k(cap.x, s), k(cap.y, s), k(cap.w, s), k(cap.h, s)),
-            k(rad, s),
-            BG_OBSIDIAN,
-            bg_a,
-        );
-        // Micro-ASCII particle perimeter cloud around main capsule
-        paint_particle_rim(&mut self.0, px, w, h, s, cap, rad, palette_for_mode(ctx.mode), true, master);
+            fill(
+                px,
+                w,
+                h,
+                (k(cap.x, s), k(cap.y, s), k(cap.w, s), k(cap.h, s)),
+                k(rad, s),
+                BG_OBSIDIAN,
+                if online { BG_ALPHA_ONLINE } else { BG_ALPHA_OFFLINE } * master,
+            );
+            // Micro-ASCII particle perimeter cloud around main capsule
+            paint_particle_rim(&mut self.0, px, w, h, s, cap, rad, palette_for_mode(ctx.mode), true, master);
+        }
 
         let draw_label = |px: &mut [u8], text: &str, rx: f64, ry: f64, col: Rgb, a: f64| {
             let available = cap.x + cap.w - rx - 6.0;
             if available < 8.0 || ry < cap.y || ry + 18.0 > cap.y + cap.h || text.is_empty() {
                 return;
             }
+            let text = if is_glass { text.trim_start_matches(":: ") } else { text };
             let text = truncate_tail(text, (available / 7.5) as usize);
             if let Some(sh) = lettered(&text, k(13.0, s).max(10), (0, 0)) {
                 if sh.w > k(available, s) {
@@ -131,6 +188,33 @@ impl IslandSurface for GdiSurface {
                 }
                 tint_alpha(px, w, h, &sh, k(rx, s), k(ry, s), col, a * master);
             }
+        };
+        let hint_bar = |px: &mut [u8], bar: RectF| {
+            if bar.h <= 1.0 {
+                return;
+            }
+            fill(
+                px,
+                w,
+                h,
+                (k(cap.x + bar.x, s), k(cap.y + bar.y - 3.0, s), k(bar.w, s).max(1), 1),
+                0,
+                ACCENT_NEBULA_DEEP,
+                0.32 * master,
+            );
+            let hovered_hit = match ctx.hovered {
+                UpgradedHit::Hub(h) => Some(h),
+                _ => None,
+            };
+            let hint = hint_for_hit(hovered_hit, ctx.hub_snap, lang::code() == "zh");
+            draw_label(
+                px,
+                hint,
+                cap.x + bar.x + 2.0,
+                cap.y + bar.y + 2.0,
+                if hovered_hit.is_some() { TEXT_SECONDARY } else { TEXT_MUTED },
+                if hovered_hit.is_some() { 0.94 } else { 0.78 },
+            );
         };
         let button = |px: &mut [u8], r: RectF, label: &str, col: Rgb, a: f64, rim: Rgb| {
             if r.x < 0.0 || r.y < 0.0 || r.x + r.w > cap.w || r.y + r.h > cap.h {
@@ -140,7 +224,11 @@ impl IslandSurface for GdiSurface {
             let y = k(cap.y + r.y, s);
             let width = k(r.w, s);
             let height = k(r.h, s);
-            if a > 0.005 {
+            if is_glass {
+                if a > 0.005 && a < 0.5 {
+                    fill(px, w, h, (x, y, width, height), height / 2, rim, 0.16 * master);
+                }
+            } else if a > 0.005 {
                 let rad_dp = (r.h * 0.45).min(11.0).max(6.0);
                 fill(px, w, h, (x, y, width, height), k(rad_dp, s), col, a * master);
                 // Micro-dotted top/bottom rim accents inset past rounded corners
@@ -167,6 +255,10 @@ impl IslandSurface for GdiSurface {
                 }
             }
             let limit = ((r.w - 6.0) / 6.5).max(1.0) as usize;
+            let label = if is_glass {
+                label.trim_start_matches(":: ").trim_start_matches(">_ ").trim_start_matches("// ")
+                    .trim_start_matches('[').trim_end_matches(']').trim()
+            } else { label };
             let text = truncate_tail(label, limit);
             if let Some(sh) = lettered(&text, k(11.5, s), (0, 0)) {
                 if sh.w <= width {
@@ -356,7 +448,7 @@ impl IslandSurface for GdiSurface {
                     TEXT_SECONDARY,
                     0.96,
                 );
-                let al = ApprovalLayout::compute(cap.w, cap.h);
+                let al = ApprovalLayout::for_skin(cap.w, cap.h, ctx.hub_snap.skin);
                 button(
                     px,
                     al.deny,
@@ -523,6 +615,38 @@ impl IslandSurface for GdiSurface {
                         );
                     }
                 }
+                if let Some(segs) = layout.interaction_mode_segs {
+                    for (mode, r) in segs {
+                        if r.y < layout.viewport.y || r.y + r.h > layout.viewport.y + layout.viewport.h {
+                            continue;
+                        }
+                        let sel = snap.interaction_mode == mode;
+                        button(
+                            px,
+                            r,
+                            &segment_label(mode.label(), sel),
+                            if sel { ACCENT_NEBULA } else { BG_OBSIDIAN_CARD },
+                            if sel { 0.30 } else { 0.86 },
+                            if sel { ACCENT_NEBULA_SOFT } else { ACCENT_NEBULA_DEEP },
+                        );
+                    }
+                }
+                if let Some(segs) = layout.skin_segs {
+                    for (skin, r) in segs {
+                        if r.y < layout.viewport.y || r.y + r.h > layout.viewport.y + layout.viewport.h {
+                            continue;
+                        }
+                        let sel = snap.skin == skin;
+                        button(
+                            px,
+                            r,
+                            &segment_label(skin.label(), sel),
+                            if sel { ACCENT_NEBULA } else { BG_OBSIDIAN_CARD },
+                            if sel { 0.30 } else { 0.86 },
+                            if sel { ACCENT_NEBULA_SOFT } else { ACCENT_NEBULA_DEEP },
+                        );
+                    }
+                }
                 if let Some(btns) = layout.hotkey_alt_btns {
                     for (action, r) in btns {
                         if r.y < layout.viewport.y || r.y + r.h > layout.viewport.y + layout.viewport.h {
@@ -546,7 +670,7 @@ impl IslandSurface for GdiSurface {
                     if r.y < layout.viewport.y || r.y + r.h > layout.viewport.y + layout.viewport.h {
                         continue;
                     }
-                    let check = if row.checked { "[✓] " } else { "" };
+                    let check = if !row.checked { "" } else if is_glass { "✓ " } else { "[✓] " };
                     let label = format!("{check}{}  {}", row.title, row.detail);
                     let rim = if row.warning {
                         ACCENT_DANGER
@@ -564,12 +688,13 @@ impl IslandSurface for GdiSurface {
                         rim,
                     );
                 }
+                hint_bar(px, layout.hint_bar);
             }
             IslandMode::Hub => {
-                let layout = HubLayout::compute(cap.w);
+                let layout = HubLayout::for_skin(cap.w, ctx.hub_snap.skin);
                 draw_label(
                     px,
-                    &format!(":: {BRAND_UPPER}"),
+                    &if is_glass { "SkyVox".to_owned() } else { format!(":: {BRAND_UPPER}") },
                     cap.x + 16.0,
                     cap.y + 12.0,
                     TEXT_PRIMARY,
@@ -592,7 +717,7 @@ impl IslandSurface for GdiSurface {
                 );
                 draw_label(
                     px,
-                    &ctx.hub_snap.display_model(),
+                    &format!("{}  ›", ctx.hub_snap.display_model()),
                     cap.x + 28.0,
                     cap.y + 68.0,
                     TEXT_PRIMARY,
@@ -604,7 +729,7 @@ impl IslandSurface for GdiSurface {
                         button(
                             px,
                             r,
-                            &segment_label(&level.short_label(), sel),
+                            &level.short_label(),
                             if sel { ACCENT_NEBULA } else { BG_OBSIDIAN_CARD },
                             if sel { 0.30 } else { 0.85 },
                             if sel {
@@ -630,7 +755,11 @@ impl IslandSurface for GdiSurface {
                 button(
                     px,
                     layout.always_toggle,
-                    &format!("{} {}", hotkey_label(HotkeyAction::AlwaysListen), toggle_badge(snap.always)),
+                    &format!("{} {}", hotkey_label(HotkeyAction::AlwaysListen), if is_glass {
+                        match (snap.always, lang::code() == "zh") {
+                            (true, true) => "开", (false, true) => "关", (true, false) => "On", (false, false) => "Off",
+                        }
+                    } else { toggle_badge(snap.always) }),
                     if snap.always { ACCENT_LISTEN } else { BG_OBSIDIAN_CARD },
                     if snap.always { 0.22 } else { 0.88 },
                     if snap.always { ACCENT_LISTEN } else { TEXT_MUTED },
@@ -644,11 +773,7 @@ impl IslandSurface for GdiSurface {
                     ACCENT_NEBULA_DEEP,
                 );
                 for (mode, r) in layout.guard_segs {
-                    let raw = match mode {
-                        MouseGuard::Relaxed => lang::tr("Relaxed", &[]),
-                        MouseGuard::ClickOnly => lang::tr("Click only", &[]),
-                        MouseGuard::Strict => lang::tr("Strict", &[]),
-                    };
+                    let raw = mode.short_label();
                     let sel = mode == snap.mouse_guard;
                     button(
                         px,
@@ -670,7 +795,8 @@ impl IslandSurface for GdiSurface {
                     button(
                         px,
                         r,
-                        &format!("{} {}", label, hotkey_badge(snap.hotkeys.get(action))),
+                        &if is_glass { format!("{}  {}", label, snap.hotkeys.get(action)) }
+                        else { format!("{} {}", label, hotkey_badge(snap.hotkeys.get(action))) },
                         BG_OBSIDIAN_CARD,
                         0.90,
                         ACCENT_NEBULA_DEEP,
@@ -700,6 +826,7 @@ impl IslandSurface for GdiSurface {
                     0.22,
                     ACCENT_DANGER,
                 );
+                hint_bar(px, layout.hint_bar);
             }
         }
 
@@ -735,7 +862,7 @@ impl IslandSurface for GdiSurface {
                     ACCENT_NEBULA_SOFT
                 },
             );
-            button(px, r.menu, "::", BG_OBSIDIAN_CARD, 0.85, ACCENT_NEBULA_SOFT);
+            button(px, r.menu, if is_glass { "•••" } else { "::" }, BG_OBSIDIAN_CARD, 0.85, ACCENT_NEBULA_SOFT);
         }
 
         Ok(())

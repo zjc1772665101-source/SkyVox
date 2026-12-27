@@ -60,3 +60,34 @@ impl TrayMark {
         self.mascot.rest(t)
     }
 }
+
+/// Builds a concise taskbar hover tooltip that surfaces active interaction mode,
+/// single-window lock state, and running background jobs without exceeding Win32's 127-char limit.
+pub fn format_tray_tooltip(
+    base_line: &str,
+    mode_label: &str,
+    bg_running: usize,
+    single_window: bool,
+    zh: bool,
+) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    if zh {
+        parts.push(format!("SkyVox：{base_line}"));
+    } else {
+        parts.push(format!("SkyVox: {base_line}"));
+    }
+    if !mode_label.is_empty() {
+        parts.push(mode_label.to_string());
+    }
+    if single_window {
+        parts.push(if zh { "单窗锁定".into() } else { "1-Window".into() });
+    }
+    if bg_running > 0 {
+        parts.push(if zh {
+            format!("后台 {bg_running}")
+        } else {
+            format!("BG {bg_running}")
+        });
+    }
+    parts.join(" · ")
+}

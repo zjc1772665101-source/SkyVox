@@ -5,7 +5,8 @@
 //! Audio are invoked directly via standard WinRT/COM ABIs without spawning external processes or
 //! adding extra Cargo dependencies.
 
-use std::time::Duration;
+use kalino_base::protocol::ActionResultState;
+use std::time::{Duration, Instant};
 
 /// Mirrors `Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,14 +87,266 @@ pub enum SessionSelection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlOutcome {
+    Unknown {
+        detail: String,
+        elapsed_ms: u64,
+        writes: u32,
+    },
+    Pending {
+        reply: String,
+        detail: String,
+        elapsed_ms: u64,
+        writes: u32,
+    },
     Done {
         reply: String,
         detail: String,
         elapsed_ms: u64,
+        writes: u32,
     },
     Fallback {
         reason: String,
     },
+}
+
+impl ControlOutcome {
+    pub fn write_attempts(&self) -> u32 {
+        match self {
+            Self::Unknown { writes, .. }
+            | Self::Pending { writes, .. }
+            | Self::Done { writes, .. } => *writes,
+            Self::Fallback { .. } => 0,
+        }
+    }
+
+    pub fn result_state(&self) -> ActionResultState {
+        match self {
+            Self::Done { .. } => ActionResultState::Verified,
+            Self::Pending { .. } => ActionResultState::AcceptedPending,
+            Self::Unknown { .. } => ActionResultState::Unknown,
+            Self::Fallback { .. } => ActionResultState::NotSent,
+        }
+    }
+
+    /// Only explicit `Fallback` (`NotSent`, 0 writes) may try another channel.
+    pub fn may_fallback(&self) -> bool {
+        matches!(self, Self::Fallback { .. })
+    }
+}
+
+pub fn track_changed(before: &str, after: &str) -> bool {
+    !before.trim().is_empty() && !after.trim().is_empty() && before.trim() != after.trim()
+}
+
+pub fn pending_skip(elapsed_ms: u64) -> ControlOutcome {
+    ControlOutcome::Pending {
+        reply: "已发送切歌请求，等待播放器更新曲目信息".into(),
+        detail: "gsmtc skip accepted, metadata pending".into(),
+        elapsed_ms,
+        writes: 1,
+    }
+}
+
+/// Once submitted, a skip must never be repeated by the planner on missing evidence.
+pub fn skip_outcome(
+    before: &str,
+    after: &str,
+    status: PlaybackStatus,
+    elapsed_ms: u64,
+) -> Option<ControlOutcome> {
+    if status == PlaybackStatus::Closed {
+        Some(ControlOutcome::Unknown {
+            detail: "session closed after skip".into(),
+            elapsed_ms,
+            writes: 1,
+        })
+    } else if !track_changed(before, after) {
+        Some(pending_skip(elapsed_ms))
+    } else {
+        None
+    }
+}
+
+/// Detects when a media intent is already satisfied by a matching session so zero system
+/// writes/keys need to be emitted (e.g. saying "暂停" when the target player is already paused).
+pub fn already_satisfied<'a>(
+    intent: MediaIntent,
+    sessions: &'a [SessionInfo],
+    foreground_process: Option<&str>,
+) -> Option<&'a SessionInfo> {
+    let fg = foreground_process.map(str::trim).filter(|s| !s.is_empty());
+    let is_fg = |s: &SessionInfo| fg.is_some_and(|p| matches_foreground(&s.source_app, p));
+    let mut candidates: Vec<(usize, (u8, u8, usize))> = sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| match intent {
+            MediaIntent::Pause => matches!(s.status, PlaybackStatus::Paused | PlaybackStatus::Stopped),
+            MediaIntent::Resume => s.status == PlaybackStatus::Playing,
+            _ => false,
+        })
+        .map(|(i, s)| {
+            let fg_rank = if is_fg(s) { 0 } else { 1 };
+            let cur_rank = if s.is_current { 0 } else { 1 };
+            (i, (fg_rank, cur_rank, i))
+        })
+        .collect();
+    candidates.sort_by_key(|(_, key)| *key);
+    candidates.first().map(|(i, _)| &sessions[*i])
+}
+
+/// Post-dispatch readback snapshot of the bound media session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionReadback {
+    pub source_app: String,
+    pub status: PlaybackStatus,
+    pub title: String,
+    /// True if the active media session switched to a different player/session identity.
+    pub session_switched: bool,
+}
+
+/// Abstract media session driver for deterministic, side-effect-counted testing of media control
+/// invariants (0-write pause idempotency, at-most-once slow skip, identical track names, and
+/// no cross-session retry on media session switch).
+pub trait MediaSessionDriver {
+    fn list_sessions(&self) -> Result<Vec<SessionInfo>, String>;
+    fn invoke(&self, session_index: usize, source_app: &str, intent: MediaIntent) -> Result<bool, String>;
+    fn read_after(&self, session_index: usize, source_app: &str) -> Result<SessionReadback, String>;
+}
+
+/// Executes a media intent against any [`MediaSessionDriver`] enforcing Single Write Commit Point
+/// invariants:
+/// * Already paused (or already playing for resume): 0 writes, returns `Done { writes: 0 }`.
+/// * Once `invoke` has been issued (`writes = 1`), never falls back or retries across sessions.
+/// * Identical track title after skip never fabricates `Verified` — returns `Pending { writes: 1 }`.
+/// * Session switch/closure after skip returns `Unknown { writes: 1 }` without cross-session write.
+pub fn execute_media_with_driver<D: MediaSessionDriver>(
+    intent: MediaIntent,
+    foreground_hint: Option<&str>,
+    driver: &D,
+) -> ControlOutcome {
+    let started = Instant::now();
+    let sessions = match driver.list_sessions() {
+        Ok(s) => s,
+        Err(reason) => return ControlOutcome::Fallback { reason },
+    };
+
+    let selected_idx = match select_session(intent, &sessions, foreground_hint) {
+        SessionSelection::Selected(i) => i,
+        SessionSelection::NoMatch(reason) => {
+            if let Some(sat) = already_satisfied(intent, &sessions, foreground_hint) {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let label = sat.display_name();
+                let reply = match intent {
+                    MediaIntent::Pause => format!("已经暂停（{label}）"),
+                    MediaIntent::Resume => format!("已经在播放（{label}）"),
+                    _ => format!("已完成 {label}"),
+                };
+                return ControlOutcome::Done {
+                    reply,
+                    detail: format!(
+                        "already_satisfied app={} status={:?} writes=0 ({elapsed_ms}ms)",
+                        sat.source_app, sat.status
+                    ),
+                    elapsed_ms,
+                    writes: 0,
+                };
+            }
+            return ControlOutcome::Fallback {
+                reason: reason.into(),
+            };
+        }
+    };
+
+    let target = &sessions[selected_idx];
+    let before_status = target.status;
+    let title_before = target.title.clone();
+    let bound_app = target.source_app.clone();
+
+    let accepted = match driver.invoke(target.index, &bound_app, intent) {
+        Ok(true) => true,
+        Ok(false) => {
+            return ControlOutcome::Fallback {
+                reason: "media_command_rejected".into(),
+            };
+        }
+        Err(why) => {
+            // Transport/async error after dispatch attempt: possibly delivered -> Unknown, no retry.
+            return ControlOutcome::Unknown {
+                detail: format!("media invoke uncertain ({why}); no retry"),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                writes: 1,
+            };
+        }
+    };
+    debug_assert!(accepted);
+
+    let readback = match driver.read_after(target.index, &bound_app) {
+        Ok(r) => r,
+        Err(why) => {
+            return ControlOutcome::Unknown {
+                detail: format!("readback failed after dispatch ({why}); no retry"),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                writes: 1,
+            };
+        }
+    };
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if readback.session_switched
+        || (!readback.source_app.is_empty()
+            && normalize_app_token(&readback.source_app) != normalize_app_token(&bound_app))
+    {
+        return ControlOutcome::Unknown {
+            detail: format!(
+                "media_session_switched bound={} observed={}; no cross-session retry",
+                bound_app, readback.source_app
+            ),
+            elapsed_ms,
+            writes: 1,
+        };
+    }
+
+    let is_skip = matches!(intent, MediaIntent::Next | MediaIntent::Prev);
+    if is_skip {
+        if let Some(outcome) = skip_outcome(&title_before, &readback.title, readback.status, elapsed_ms) {
+            return outcome;
+        }
+    }
+
+    let verified = verify_media_transition(
+        intent,
+        before_status,
+        readback.status,
+        &title_before,
+        &readback.title,
+    );
+    if !verified {
+        // Dispatched once and accepted by player, but state has not changed yet -> never retry!
+        return ControlOutcome::Unknown {
+            detail: format!(
+                "playback_status_unchanged({:?}->{:?}) after 1 write; no retry",
+                before_status, readback.status
+            ),
+            elapsed_ms,
+            writes: 1,
+        };
+    }
+
+    let mut updated = target.clone();
+    if !readback.title.trim().is_empty() {
+        updated.title = readback.title;
+    }
+    let label = updated.display_name();
+    let reply = format_media_reply(intent, &label, readback.status);
+    ControlOutcome::Done {
+        reply,
+        detail: format!(
+            "gsmtc app={} status={:?}->{:?} writes=1 ({elapsed_ms}ms)",
+            bound_app, before_status, readback.status
+        ),
+        elapsed_ms,
+        writes: 1,
+    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -896,6 +1149,13 @@ mod win {
         }
         match rx.recv_timeout(Duration::from_millis(1600)) {
             Ok(outcome) => outcome,
+            Err(_) if matches!(intent, MediaIntent::Next | MediaIntent::Prev) => {
+                ControlOutcome::Unknown {
+                    detail: "gsmtc skip timeout".into(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    writes: 1,
+                }
+            }
             Err(_) => ControlOutcome::Fallback {
                 reason: "gsmtc_timeout".into(),
             },
@@ -1033,6 +1293,24 @@ mod win {
             let selected_idx = match select_session(intent, &infos, foreground_process) {
                 SessionSelection::Selected(i) => i,
                 SessionSelection::NoMatch(reason) => {
+                    if let Some(sat) = already_satisfied(intent, &infos, foreground_process) {
+                        let elapsed_ms = started.elapsed().as_millis() as u64;
+                        let label = sat.display_name();
+                        let reply = match intent {
+                            MediaIntent::Pause => format!("已经暂停（{label}）"),
+                            MediaIntent::Resume => format!("已经在播放（{label}）"),
+                            _ => format!("已完成 {label}"),
+                        };
+                        return ControlOutcome::Done {
+                            reply,
+                            detail: format!(
+                                "gsmtc already_satisfied app={} status={:?} writes=0 ({elapsed_ms}ms)",
+                                sat.source_app, sat.status
+                            ),
+                            elapsed_ms,
+                            writes: 0,
+                        };
+                    }
                     return ControlOutcome::Fallback {
                         reason: reason.into(),
                     };
@@ -1062,11 +1340,17 @@ mod win {
 
             let accepted = match invoke_session_slot(target, slot, Duration::from_millis(500)) {
                 Ok(v) => v,
-                Err(why) => return ControlOutcome::Fallback { reason: why },
+                Err(why) => {
+                    return ControlOutcome::Unknown {
+                        detail: why,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        writes: 1,
+                    };
+                }
             };
-            if !accepted && matches!(intent, MediaIntent::Next | MediaIntent::Prev) {
+            if !accepted {
                 return ControlOutcome::Fallback {
-                    reason: "skip_rejected".into(),
+                    reason: "media_command_rejected".into(),
                 };
             }
 
@@ -1081,7 +1365,8 @@ mod win {
                 &title_before,
                 &title_before,
             );
-            while !verified && Instant::now() < poll_deadline {
+            let skip=matches!(intent,MediaIntent::Next|MediaIntent::Prev);
+            while (!verified || skip && !track_changed(&title_before,&title_after)) && Instant::now() < poll_deadline {
                 thread::sleep(Duration::from_millis(25));
                 after_status = read_session_playback(target).0;
                 if matches!(intent, MediaIntent::Next | MediaIntent::Prev) {
@@ -1099,22 +1384,20 @@ mod win {
                 );
             }
 
-            // For Next/Prev, some players accept TrySkip*Async without immediately pushing new
-            // metadata or Changing state; accept if GSMTC returned true and session stays active.
-            if !verified
-                && matches!(intent, MediaIntent::Next | MediaIntent::Prev)
-                && accepted
-                && after_status != PlaybackStatus::Closed
-            {
-                verified = true;
+            if skip && accepted {
+                if let Some(outcome)=skip_outcome(&title_before,&title_after,after_status,started.elapsed().as_millis() as u64){
+                    return outcome
+                }
             }
 
             if !verified {
-                return ControlOutcome::Fallback {
-                    reason: format!(
-                        "playback_status_unchanged({:?}->{:?})",
+                return ControlOutcome::Unknown {
+                    detail: format!(
+                        "playback_status_unchanged({:?}->{:?}) after 1 write; no retry",
                         before_status, after_status
                     ),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    writes: 1,
                 };
             }
 
@@ -1123,13 +1406,14 @@ mod win {
             let reply = format_media_reply(intent, &label, after_status);
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let detail = format!(
-                "gsmtc app={} status={:?}->{:?} ({}ms)",
+                "gsmtc app={} status={:?}->{:?} writes=1 ({}ms)",
                 target_info.source_app, before_status, after_status, elapsed_ms
             );
             ControlOutcome::Done {
                 reply,
                 detail,
                 elapsed_ms,
+                writes: 1,
             }
         }
     }
@@ -1220,8 +1504,9 @@ mod win {
                         let elapsed_ms = started.elapsed().as_millis() as u64;
                         return ControlOutcome::Done {
                             reply: "当前已是静音状态".into(),
-                            detail: format!("core_audio mute=true (already, {elapsed_ms}ms)"),
+                            detail: format!("core_audio mute=true (already, writes=0, {elapsed_ms}ms)"),
                             elapsed_ms,
+                            writes: 0,
                         };
                     }
                     if !succeeded(set_mute(vol.raw(), 1, ptr::null())) {
@@ -1231,15 +1516,18 @@ mod win {
                     }
                     let mut muted_after: i32 = 0;
                     if !succeeded(get_mute(vol.raw(), &mut muted_after)) || muted_after == 0 {
-                        return ControlOutcome::Fallback {
-                            reason: "mute_verify_failed".into(),
+                        return ControlOutcome::Unknown {
+                            detail: "mute_verify_failed after 1 write".into(),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            writes: 1,
                         };
                     }
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     ControlOutcome::Done {
                         reply: "已静音".into(),
-                        detail: format!("core_audio mute=false->true ({elapsed_ms}ms)"),
+                        detail: format!("core_audio mute=false->true writes=1 ({elapsed_ms}ms)"),
                         elapsed_ms,
+                        writes: 1,
                     }
                 }
                 VolumeIntent::Unmute => {
@@ -1247,8 +1535,9 @@ mod win {
                         let elapsed_ms = started.elapsed().as_millis() as u64;
                         return ControlOutcome::Done {
                             reply: format!("当前未静音（音量 {pct_before}%）"),
-                            detail: format!("core_audio mute=false (already, vol={pct_before}%, {elapsed_ms}ms)"),
+                            detail: format!("core_audio mute=false (already, writes=0, vol={pct_before}%, {elapsed_ms}ms)"),
                             elapsed_ms,
+                            writes: 0,
                         };
                     }
                     if !succeeded(set_mute(vol.raw(), 0, ptr::null())) {
@@ -1258,15 +1547,18 @@ mod win {
                     }
                     let mut muted_after: i32 = 1;
                     if !succeeded(get_mute(vol.raw(), &mut muted_after)) || muted_after != 0 {
-                        return ControlOutcome::Fallback {
-                            reason: "unmute_verify_failed".into(),
+                        return ControlOutcome::Unknown {
+                            detail: "unmute_verify_failed after 1 write".into(),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            writes: 1,
                         };
                     }
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     ControlOutcome::Done {
                         reply: format!("已取消静音（当前音量 {pct_before}%）"),
-                        detail: format!("core_audio mute=true->false vol={pct_before}% ({elapsed_ms}ms)"),
+                        detail: format!("core_audio mute=true->false vol={pct_before}% writes=1 ({elapsed_ms}ms)"),
                         elapsed_ms,
+                        writes: 1,
                     }
                 }
                 VolumeIntent::ToggleMute => {
@@ -1278,8 +1570,10 @@ mod win {
                     }
                     let mut muted_after: i32 = muted_before;
                     if !succeeded(get_mute(vol.raw(), &mut muted_after)) || muted_after != target_mute {
-                        return ControlOutcome::Fallback {
-                            reason: "toggle_mute_verify_failed".into(),
+                        return ControlOutcome::Unknown {
+                            detail: "toggle_mute_verify_failed after 1 write".into(),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            writes: 1,
                         };
                     }
                     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1290,8 +1584,9 @@ mod win {
                     };
                     ControlOutcome::Done {
                         reply,
-                        detail: format!("core_audio mute={was_muted}->{} ({elapsed_ms}ms)", muted_after != 0),
+                        detail: format!("core_audio mute={was_muted}->{} writes=1 ({elapsed_ms}ms)", muted_after != 0),
                         elapsed_ms,
+                        writes: 1,
                     }
                 }
                 VolumeIntent::StepUp | VolumeIntent::StepDown => {
@@ -1310,8 +1605,9 @@ mod win {
                         };
                         return ControlOutcome::Done {
                             reply,
-                            detail: format!("core_audio vol={pct_before}% boundary ({elapsed_ms}ms)"),
+                            detail: format!("core_audio vol={pct_before}% boundary writes=0 ({elapsed_ms}ms)"),
                             elapsed_ms,
+                            writes: 0,
                         };
                     }
                     if !succeeded(set_scalar(vol.raw(), target, ptr::null())) {
@@ -1321,16 +1617,20 @@ mod win {
                     }
                     let mut level_after: f32 = level_before;
                     if !succeeded(get_scalar(vol.raw(), &mut level_after)) {
-                        return ControlOutcome::Fallback {
-                            reason: "volume_verify_read_failed".into(),
+                        return ControlOutcome::Unknown {
+                            detail: "volume_verify_read_failed after 1 write".into(),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            writes: 1,
                         };
                     }
                     let moved = (level_after - target).abs() <= 0.03
                         || (up && level_after > level_before + 0.01)
                         || (!up && level_after < level_before - 0.01);
                     if !moved {
-                        return ControlOutcome::Fallback {
-                            reason: "volume_unchanged".into(),
+                        return ControlOutcome::Unknown {
+                            detail: "volume_unchanged after 1 write".into(),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            writes: 1,
                         };
                     }
                     let pct_after = (level_after.clamp(0.0, 1.0) * 100.0).round() as u32;
@@ -1342,11 +1642,120 @@ mod win {
                     };
                     ControlOutcome::Done {
                         reply,
-                        detail: format!("core_audio vol={pct_before}%->{pct_after}% ({elapsed_ms}ms)"),
+                        detail: format!("core_audio vol={pct_before}%->{pct_after}% writes=1 ({elapsed_ms}ms)"),
                         elapsed_ms,
+                        writes: 1,
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeMediaDriver {
+        sessions: Vec<SessionInfo>,
+        readback: SessionReadback,
+        writes: AtomicUsize,
+    }
+
+    impl MediaSessionDriver for FakeMediaDriver {
+        fn list_sessions(&self) -> Result<Vec<SessionInfo>, String> {
+            Ok(self.sessions.clone())
+        }
+
+        fn invoke(
+            &self,
+            _session_index: usize,
+            _source_app: &str,
+            _intent: MediaIntent,
+        ) -> Result<bool, String> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+
+        fn read_after(
+            &self,
+            _session_index: usize,
+            _source_app: &str,
+        ) -> Result<SessionReadback, String> {
+            Ok(self.readback.clone())
+        }
+    }
+
+    fn sess(app: &str, title: &str, status: PlaybackStatus) -> SessionInfo {
+        SessionInfo {
+            index: 0,
+            source_app: app.into(),
+            title: title.into(),
+            artist: String::new(),
+            status,
+            is_current: true,
+            can_pause: true,
+            can_play: true,
+            can_toggle: true,
+            can_next: true,
+            can_prev: true,
+        }
+    }
+
+    #[test]
+    fn already_paused_emits_zero_writes_and_returns_verified() {
+        let driver = FakeMediaDriver {
+            sessions: vec![sess("Spotify.exe", "Nocturne", PlaybackStatus::Paused)],
+            readback: SessionReadback {
+                source_app: "Spotify.exe".into(),
+                status: PlaybackStatus::Paused,
+                title: "Nocturne".into(),
+                session_switched: false,
+            },
+            writes: AtomicUsize::new(0),
+        };
+        let outcome = execute_media_with_driver(MediaIntent::Pause, Some("Spotify.exe"), &driver);
+        assert_eq!(driver.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(outcome.result_state(), ActionResultState::Verified);
+        assert_eq!(outcome.write_attempts(), 0);
+        assert!(!outcome.may_fallback());
+    }
+
+    #[test]
+    fn slow_skip_and_same_title_dispatch_once_and_never_fabricate_verified() {
+        let driver = FakeMediaDriver {
+            sessions: vec![sess("Spotify.exe", "Intro", PlaybackStatus::Playing)],
+            readback: SessionReadback {
+                source_app: "Spotify.exe".into(),
+                status: PlaybackStatus::Playing,
+                title: "Intro".into(),
+                session_switched: false,
+            },
+            writes: AtomicUsize::new(0),
+        };
+        let outcome = execute_media_with_driver(MediaIntent::Next, Some("Spotify.exe"), &driver);
+        assert_eq!(driver.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome.result_state(), ActionResultState::AcceptedPending);
+        assert_eq!(outcome.write_attempts(), 1);
+        assert!(!outcome.may_fallback());
+    }
+
+    #[test]
+    fn session_switch_after_dispatch_reports_unknown_without_cross_session_write() {
+        let driver = FakeMediaDriver {
+            sessions: vec![sess("Spotify.exe", "Song A", PlaybackStatus::Playing)],
+            readback: SessionReadback {
+                source_app: "msedge.exe".into(),
+                status: PlaybackStatus::Playing,
+                title: "Video B".into(),
+                session_switched: true,
+            },
+            writes: AtomicUsize::new(0),
+        };
+        let outcome = execute_media_with_driver(MediaIntent::Next, Some("Spotify.exe"), &driver);
+        assert_eq!(driver.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome.result_state(), ActionResultState::Unknown);
+        assert!(!outcome.may_fallback());
     }
 }

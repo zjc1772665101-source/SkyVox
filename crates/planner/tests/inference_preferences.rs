@@ -24,7 +24,7 @@ fn changing_reasoning_and_speed_preserves_accepted_turns() {
     std::fs::write(&image, bytes_of("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")).unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let planner = HostedPlanner::new(Box::new(Capture(requests.clone())), ChatGPT::new(1), Settings::default());
-    for (i, reasoning) in ["off", "low", "medium", "xhigh"].into_iter().enumerate() {
+    for (i, reasoning) in ["off", "minimal", "low", "medium", "high", "xhigh", "max"].into_iter().enumerate() {
         let req: Plan = serde_json::from_value(json!({"request":i.to_string(),"version":1,"first":i,
             "transcript":["hello"],
             "observation":{"obs_id":"o","t":0,"clock":"2026-01-01","tz":"UTC","frontmost":"","focused":"",

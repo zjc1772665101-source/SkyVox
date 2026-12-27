@@ -22,3 +22,4 @@ pub mod hearing;
 pub mod start;
 pub mod live;
 pub mod cli;
+pub mod doctor;

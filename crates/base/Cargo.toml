@@ -6,6 +6,7 @@ license = "Apache-2.0"
 description = "What every part of the Kalino core shares: where things are kept, locks, secrets, the user's language and words, the protocol, screenshots"
 
 [dependencies]
+base64 = "0.22"
 kalino-agent-core = { path = "../agent" }
 fancy-regex = "0.14"
 image-webp = "0.2"

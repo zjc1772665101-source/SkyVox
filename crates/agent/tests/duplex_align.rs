@@ -1,6 +1,9 @@
 use kalino_agent_core::action::Action;
 use kalino_agent_core::desktop::Desktop;
-use kalino_agent_core::duplex::{self, RefState, TimedAligner, Whole, HOLD, RATE};
+use kalino_agent_core::duplex::{
+    self, AcousticCondition, AlignProfile, FallbackReason, RefState, TimedAligner, Whole,
+    HEADPHONES_MIC_DELAY, HOLD, RATE, TIMED_MIC_DELAY,
+};
 use kalino_agent_core::frame::Frame;
 use kalino_agent_core::picture::Format;
 use kalino_agent_core::rest::Redraws;
@@ -415,4 +418,164 @@ fn duplex_stream_recovers_quickly_after_playing_error() {
         saw_nonzero_far,
         "playing_timed should recover rapidly after error and deliver aligned reference audio"
     );
+}
+
+#[test]
+fn headphones_low_latency_saves_100ms_and_never_drops_speech_on_downswitch() {
+    // 1. Fresh low-latency aligner buffers only 20ms (320 samples) vs 120ms (1920 samples).
+    let mut low = TimedAligner::new();
+    assert_eq!(low.profile(), AlignProfile::SpeakerConservative);
+    assert_eq!(low.target_delay_samples(), TIMED_MIC_DELAY);
+    assert!(low.set_profile(AlignProfile::HeadphonesLowLatency));
+    assert_eq!(low.target_delay_samples(), HEADPHONES_MIC_DELAY);
+    assert_eq!(TIMED_MIC_DELAY - HEADPHONES_MIC_DELAY, RATE / 10); // exact 100ms savings
+
+    let mut conservative = TimedAligner::new();
+    let chunk = 320usize; // 20ms chunks
+    let mut low_near = Vec::new();
+    let mut cons_near = Vec::new();
+
+    for step in 0..20 {
+        let t = 1.0 + step as f64 * 0.02;
+        let mut mic = vec![0i16; chunk];
+        if step == 5 {
+            mic = render_burst(chunk, 100);
+        }
+        for (n, _) in low.join_samples(t, &mic) {
+            low_near.push(n);
+        }
+        for (n, _) in conservative.join_samples(t, &mic) {
+            cons_near.push(n);
+        }
+    }
+
+    let low_peak = pulse_index(&low_near, 8000).expect("low-latency pulse present");
+    let cons_peak = pulse_index(&cons_near, 8000).expect("conservative pulse present");
+    assert_eq!(
+        cons_peak - low_peak,
+        TIMED_MIC_DELAY - HEADPHONES_MIC_DELAY,
+        "headphones low-latency mode must emit speech exactly 100ms (1600 samples) earlier"
+    );
+
+    // 2. Runtime switch from Conservative -> HeadphonesLowLatency while speech is already buffered
+    //    must preserve the buffered speech pulse verbatim and contract once silence arrives.
+    let mut switcher = TimedAligner::new();
+    let mut out_near = Vec::new();
+    for step in 0..25 {
+        let t = 5.0 + step as f64 * 0.02;
+        let mut mic = vec![0i16; chunk];
+        if step == 4 {
+            // Put an active speech pulse into the 120ms conservative buffer.
+            mic = render_burst(chunk, 40);
+        }
+        if step == 5 {
+            // Switch to 20ms right while the pulse is still sitting inside mic_buf!
+            assert!(switcher.set_profile(AlignProfile::HeadphonesLowLatency));
+        }
+        for (n, _) in switcher.join_samples(t, &mic) {
+            out_near.push(n);
+        }
+    }
+    let peaks = pulse_indices(&out_near, 8000, 100);
+    assert_eq!(
+        peaks.len(),
+        1,
+        "down-switching to 20ms mid-speech must never drop buffered speech"
+    );
+    assert_eq!(
+        switcher.current_delay_samples(),
+        HEADPHONES_MIC_DELAY,
+        "after speech passes into silence, buffer must converge to 20ms"
+    );
+}
+
+#[test]
+fn headphones_profile_falls_back_seamlessly_without_dropping_frames_on_hazards() {
+    // Case A: Speaker leakage / double-talk fallback preserves buffered speech and restores 80ms far lead.
+    let mut aligner = TimedAligner::new();
+    assert!(aligner.set_profile(AlignProfile::HeadphonesLowLatency));
+    let chunk = 320usize; // 20ms
+    let echo_delay = 320usize; // 20ms
+    let pulse1_t = 2.04f64;
+    let pulse2_t = 2.40f64;
+    let mut near_all = Vec::new();
+    let mut far_all = Vec::new();
+
+    for step in 0..45 {
+        let t = 2.0 + step as f64 * 0.02;
+        let mut played = vec![0i16; chunk];
+        for &pt in &[pulse1_t, pulse2_t] {
+            if pt >= t && pt < t + 0.02 {
+                let off = ((pt - t) * RATE as f64).round() as usize;
+                played = render_burst(chunk, off.min(chunk - 9));
+            }
+        }
+        aligner.push_played(t, &played);
+
+        let mut mic = vec![0i16; chunk];
+        for &pt in &[pulse1_t, pulse2_t] {
+            let et = pt + echo_delay as f64 / RATE as f64;
+            if et >= t && et < t + 0.02 {
+                let off = ((et - t) * RATE as f64).round() as usize;
+                mic = render_burst(chunk, off.min(chunk - 9));
+            }
+        }
+        // Trigger speaker leakage right after pulse1 enters mic_buf.
+        if step == 3 {
+            let prof = aligner.notify_acoustic_condition(AcousticCondition::SpeakerLeakage);
+            assert_eq!(prof, AlignProfile::SpeakerConservative);
+            assert_eq!(aligner.stats().last_fallback, Some(FallbackReason::SpeakerLeakage));
+            assert_eq!(aligner.stats().conservative_fallbacks, 1);
+            assert_eq!(aligner.current_delay_samples(), TIMED_MIC_DELAY);
+        }
+        for (n, f) in aligner.join_samples(t, &mic) {
+            near_all.push(n);
+            far_all.push(f);
+        }
+    }
+
+    let near_peaks = pulse_indices(&near_all, 8000, 1000);
+    assert_eq!(
+        near_peaks.len(),
+        2,
+        "both pre-fallback and post-fallback speech pulses must survive without frame loss"
+    );
+    let far_peaks = pulse_indices(&far_all, 8000, 1000);
+    assert!(far_peaks.len() >= 1);
+    let post_diff = *near_peaks.last().unwrap() as isize - *far_peaks.last().unwrap() as isize;
+    let expected = (HOLD + echo_delay) as isize;
+    assert!(
+        (post_diff - expected).abs() <= 3,
+        "after conservative fallback, far must immediately lead near by HOLD: got {post_diff}, expected {expected}"
+    );
+
+    // Case B: Device switch (interruption) forces conservative fallback and blocks re-entry while interrupted.
+    let mut dev = TimedAligner::new();
+    dev.push_played(0.0, &vec![100i16; chunk]);
+    assert!(dev.set_profile(AlignProfile::HeadphonesLowLatency));
+    dev.mark_played_interrupted("headset unplugged");
+    assert_eq!(dev.profile(), AlignProfile::SpeakerConservative);
+    assert_eq!(dev.stats().last_fallback, Some(FallbackReason::DeviceSwitch));
+    assert!(
+        !dev.set_profile(AlignProfile::HeadphonesLowLatency),
+        "must refuse low-latency mode while playback reference is interrupted"
+    );
+
+    // Case C: Sudden reference clock drift/jump (>15ms) auto-falls back to conservative 120ms.
+    let mut drift = TimedAligner::new();
+    drift.push_played(10.00, &vec![0i16; chunk]);
+    assert!(drift.set_profile(AlignProfile::HeadphonesLowLatency));
+    // Jump playback clock by +40ms (>15ms threshold).
+    drift.push_played(10.06, &vec![0i16; chunk]);
+    assert_eq!(drift.profile(), AlignProfile::SpeakerConservative);
+    assert_eq!(drift.stats().last_fallback, Some(FallbackReason::ClockDrift));
+
+    // Case D: Double-talk uncertainty falls back immediately.
+    let mut dt = TimedAligner::new();
+    assert!(dt.set_profile(AlignProfile::HeadphonesLowLatency));
+    assert_eq!(
+        dt.notify_acoustic_condition(AcousticCondition::DoubleTalkUncertain),
+        AlignProfile::SpeakerConservative
+    );
+    assert_eq!(dt.stats().last_fallback, Some(FallbackReason::DoubleTalkUncertain));
 }

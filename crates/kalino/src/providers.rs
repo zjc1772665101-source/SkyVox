@@ -321,6 +321,26 @@ pub fn define(name: &str, definition: Value, store: &Path) -> Result<(), Setting
     write(store, &s)
 }
 
+pub(crate) fn save_background(store: &Path, provider: &str, model: &str) -> Result<(), SettingsError> {
+    let selection = (!provider.is_empty()).then(|| serde_json::json!({"provider":provider,"model":model}));
+    save_background_setting(store, "_background_model", selection)
+}
+
+pub(crate) fn save_background_reasoning(store: &Path, effort: Option<&str>) -> Result<(), SettingsError> {
+    save_background_setting(store, "_background_reasoning", effort.map(Value::from))
+}
+
+fn save_background_setting(store: &Path, key: &str, selection: Option<Value>) -> Result<(), SettingsError> {
+    let _held = vault::held(&keys_of(store)).map_err(|e| SettingsError(e.to_string()))?;
+    let mut current = settings(store)?;
+    if let Some(value) = selection {
+        current.insert(key.into(), value);
+    } else {
+        current.shift_remove(key);
+    }
+    write(store, &current)
+}
+
 fn write(store: &Path, s: &Cfg) -> Result<(), SettingsError> {
     places::write_private(store, &Value::Object(s.clone())).map_err(|e| SettingsError(e.to_string()))
 }

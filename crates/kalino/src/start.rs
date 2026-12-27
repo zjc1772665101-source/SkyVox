@@ -78,7 +78,7 @@ pub fn running() -> bool {
 /// at its reply's end, so little was gained, and the first step lost its early look and its blind. --stream-acts turns
 /// that on, --no-blind the blind off (cli's START_OFF), --act-most sets the most.
 pub fn start_session() -> Options {
-    Options { look: true, jpeg: true, think_cap: 256, api_think_cap: 1024, stream_acts: false, blind: true, act_most: 12,
+    Options { look: true, jpeg: true, picture_width: 1280, think_cap: 256, api_think_cap: 1024, stream_acts: false, blind: true, act_most: 12,
               timeout: 86400.0, follow: true, conversation: true, ahead: 1, hold: 0.5, ..Options::default() }
 }
 
@@ -262,7 +262,9 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
         return Ok(2);
     }
     done(&tr("Connected to the screen, mouse and keyboard", &[]), Some(up.seconds()));
-    let chosen = if asked.names_a_model() { named(asked, key)? } else { usual(asked.settled)? };
+    let dictation=asked.session.mode==kalino_base::protocol::InteractionMode::Dictation;
+    let chosen = if dictation {Some((String::new(),Cfg::new()))}
+        else if asked.names_a_model() { named(asked, key)? } else { usual(asked.settled)? };
     let Some((kind, cfg)) = chosen else { return Ok(2) };
     let store = providers_file();
     if !kind.is_empty() {
@@ -282,6 +284,7 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
     let mut session = Options { computer: reach.computer, computer_token_file: reach.token_file.display().to_string(),
                                 here: reach.here, out: out.display().to_string(), pick_model: kind.is_empty(),
                                 ..asked.session.clone() };
+    session.no_shots |= kalino_desktop::agent::no_shots();
     if !kind.is_empty() {
         session.model = model_arg(&kind, &cfg, &store)?;
         session.key = value(&cfg, "key");
@@ -324,6 +327,7 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
             .map(py::str_of).collect();
         session.hotwords.extend(own::vocabulary(&dock));
     }
+    let _=places::write_private(&places::data().join("agent-port.json"),&serde_json::json!({"port":agent.port()}));
     Ok(engine.start(Begun { session, agent: agent.clone(), kind, cfg, voice, ears }))
 }
 

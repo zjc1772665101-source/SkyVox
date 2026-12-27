@@ -235,6 +235,33 @@ pub fn rgb_sum(f: &Frame) -> u32 {
     h.finalize()
 }
 
+/// Independent image rows. Keep small jobs inline and cap large captures at four workers.
+pub fn render_rows(out: &mut [u8], stride: usize, render: impl Fn(usize, &mut [u8]) + Sync) {
+    let rows = out.len() / stride;
+    let workers = if out.len() < 512 * 1024 {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    };
+    let band = rows.div_ceil(workers).max(1);
+    let draw = |i: usize, bytes: &mut [u8]| {
+        for (y, row) in bytes.chunks_exact_mut(stride).enumerate() {
+            render(i * band + y, row);
+        }
+    };
+    if rows <= band {
+        return draw(0, out);
+    }
+    std::thread::scope(|scope| {
+        let mut bands = out.chunks_mut(band * stride).enumerate();
+        let (_, first) = bands.next().unwrap();
+        for (i, bytes) in bands {
+            scope.spawn(move || draw(i, bytes));
+        }
+        draw(0, first);
+    });
+}
+
 /// A frame shrunk to `width` pixels wide (its height in proportion) by averaging the pixels each new one covers;
 /// the frame itself when that is not narrower.
 pub fn shrink(f: &Frame, width: usize) -> Frame {
@@ -242,48 +269,66 @@ pub fn shrink(f: &Frame, width: usize) -> Frame {
         return f.clone();
     }
     let height = 1.max(((f.height as f64) * (width as f64) / (f.width as f64)).round() as usize);
-    let (sx, sy) = (f.width as f64 / width as f64, f.height as f64 / height as f64);
     let mut out = vec![0u8; width * height * 4];
-    // The source columns and their weights for each new column, worked out once.
-    let spans: Vec<Vec<(usize, f64)>> = (0..width).map(|x| span(x, sx, f.width)).collect();
-    let mut acc = vec![0f64; width * 4];
-    for y in 0..height {
-        acc.iter_mut().for_each(|a| *a = 0.0);
-        let rows = span(y, sy, f.height);
-        let mut total = 0.0;
-        for &(r, wy) in &rows {
-            total += wy;
-            let src = f.row(r);
-            for (x, cols) in spans.iter().enumerate() {
-                for &(c, wx) in cols {
-                    let w = wx * wy;
+    if width * 2 == f.width && height * 2 == f.height {
+        // Exact 2x2 area average, including the original round-half-up rule.
+        render_rows(&mut out, width * 4, |y, dst| {
+            let rows = f.row(2 * y).chunks_exact(8).zip(f.row(2 * y + 1).chunks_exact(8));
+            for (px, (a, b)) in dst.chunks_exact_mut(4).zip(rows) {
+                for c in 0..4 {
+                    px[c] = ((a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16 + 2) / 4) as u8;
+                }
+            }
+        });
+    } else {
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        let columns = spans(f.width, width, &mut xs);
+        let rows = spans(f.height, height, &mut ys);
+        render_rows(&mut out, width * 4, |y, dst| {
+            let (vertical, total) = rows[y];
+            // Keep a small block in L1 while accumulating source rows in the original order.
+            for (chunk, cols) in dst.chunks_mut(4 * 128).zip(columns.chunks(128)) {
+                let mut acc = [[0.0; 4]; 128];
+                for &(r, wy) in vertical {
+                    let src = f.row(r);
+                    for (pixel, &(horizontal, _)) in acc.iter_mut().zip(cols) {
+                        for &(c, wx) in horizontal {
+                            let p = &src[c * 4..c * 4 + 4];
+                            for ch in 0..4 {
+                                pixel[ch] += p[ch] as f64 * (wx * wy);
+                            }
+                        }
+                    }
+                }
+                for ((px, sum), &(_, weight)) in chunk.chunks_exact_mut(4).zip(&acc).zip(cols) {
                     for ch in 0..4 {
-                        acc[x * 4 + ch] += src[c * 4 + ch] as f64 * w;
+                        px[ch] = (sum[ch] / (weight * total)).round() as u8;
                     }
                 }
             }
-        }
-        for x in 0..width {
-            let wsum: f64 = spans[x].iter().map(|s| s.1).sum::<f64>() * total;
-            for ch in 0..4 {
-                out[(y * width + x) * 4 + ch] = (acc[x * 4 + ch] / wsum).round().clamp(0.0, 255.0) as u8;
-            }
-        }
+        });
     }
     Frame { width, height, pixels: out }
 }
 
-/// The source pixels a new pixel `i` covers when `scale` old ones make one new one, with how much of each.
-fn span(i: usize, scale: f64, limit: usize) -> Vec<(usize, f64)> {
-    let (a, b) = (i as f64 * scale, ((i + 1) as f64 * scale).min(limit as f64));
-    let mut out = Vec::new();
-    let mut p = a.floor() as usize;
-    while (p as f64) < b && p < limit {
-        let w = (b.min(p as f64 + 1.0) - a.max(p as f64)).max(0.0);
-        if w > 0.0 {
-            out.push((p, w));
+/// Flatten all overlaps on one axis so rows and columns don't allocate individually.
+fn spans(input: usize, output: usize, buf: &mut Vec<(usize, f64)>) -> Vec<(&[(usize, f64)], f64)> {
+    let scale = input as f64 / output as f64;
+    buf.reserve(input + output);
+    let mut ends = Vec::with_capacity(output);
+    for i in 0..output {
+        let a = i as f64 * scale;
+        let b = ((i + 1) as f64 * scale).min(input as f64);
+        for p in a.floor() as usize..b.ceil() as usize {
+            let w = b.min(p as f64 + 1.0) - a.max(p as f64);
+            if w > 0.0 { buf.push((p, w)); }
         }
-        p += 1;
+        ends.push(buf.len());
     }
-    out
+    let mut from = 0;
+    ends.into_iter().map(|end| {
+        let weights = &buf[from..end];
+        from = end;
+        (weights, weights.iter().map(|s| s.1).sum())
+    }).collect()
 }

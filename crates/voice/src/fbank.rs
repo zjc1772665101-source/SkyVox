@@ -225,6 +225,8 @@ impl Default for FbankBank {
 pub struct OnlineFbank {
     bank: Arc<FbankBank>,
     scratch: Vec<Complex<f32>>,
+    // Absolute frame index corresponding to samples[0]. Feature indices stay absolute.
+    sample_origin: usize,
     samples: Vec<f32>,
     frames: Vec<f32>, // flattened [num_frames_ready, NUM_MEL_BINS]
     ready: usize,
@@ -235,6 +237,7 @@ impl OnlineFbank {
         Self {
             scratch: vec![Complex::default(); bank.fft.get_inplace_scratch_len()],
             bank,
+            sample_origin: 0,
             samples: Vec::new(),
             frames: Vec::new(),
             ready: 0,
@@ -243,41 +246,24 @@ impl OnlineFbank {
 
     /// Append 16 kHz mono signed 16-bit PCM samples and compute any newly available online frames.
     pub fn accept_pcm(&mut self, pcm: &[i16]) {
-        if pcm.is_empty() {
-            return;
-        }
-        self.samples.reserve(pcm.len());
-        for &s in pcm {
-            self.samples.push(s as f32 / 32_768.0);
-        }
+        self.samples.extend(pcm.iter().map(|&s| s as f32 / 32_768.0));
         self.advance();
     }
 
     /// Append 16 kHz mono PCM16 little-endian bytes and compute any newly available online frames.
     pub fn accept_pcm_bytes(&mut self, bytes: &[u8]) {
-        let pairs = bytes.len() / 2;
-        if pairs == 0 {
-            return;
-        }
-        self.samples.reserve(pairs);
-        for chunk in bytes[..pairs * 2].chunks_exact(2) {
-            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-            self.samples.push(s as f32 / 32_768.0);
-        }
+        self.samples.extend(bytes.chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32_768.0));
         self.advance();
     }
 
     /// Append normalized `[-1.0, 1.0]` float samples and compute any newly available online frames.
     pub fn accept_samples(&mut self, samples: &[f32]) {
-        if samples.is_empty() {
-            return;
-        }
         self.samples.extend_from_slice(samples);
         self.advance();
     }
 
     fn advance(&mut self) {
-        let target = FbankBank::num_frames_online(self.samples.len());
+        let target = FbankBank::num_frames_online(self.num_samples());
         if target <= self.ready {
             return;
         }
@@ -285,14 +271,21 @@ impl OnlineFbank {
         let mut buf = [Complex::new(0.0f32, 0.0); PADDED_WINDOW_SIZE];
         let mut power = [0.0f32; HALF_FFT];
         for f in self.ready..target {
-            self.bank.compute_frame(&self.samples, f, &mut buf, &mut self.scratch, &mut power, &mut self.frames);
+            self.bank.compute_frame(&self.samples, f - self.sample_origin, &mut buf, &mut self.scratch, &mut power, &mut self.frames);
         }
         self.ready = target;
+        // Retain a full window behind the next center for right-edge reflection during a lull.
+        // Compact in batches so small microphone packets don't move the tail every 10 ms.
+        let keep_from = target.saturating_sub(FRAME_LENGTH.div_ceil(FRAME_SHIFT));
+        if keep_from >= self.sample_origin + 32 {
+            self.samples.drain(..(keep_from - self.sample_origin) * FRAME_SHIFT);
+            self.sample_origin = keep_from;
+        }
     }
 
     #[inline]
     pub fn num_samples(&self) -> usize {
-        self.samples.len()
+        self.sample_origin * FRAME_SHIFT + self.samples.len()
     }
 
     /// Number of completely finalized online frames currently available.
@@ -304,7 +297,7 @@ impl OnlineFbank {
     /// Total frames that would exist if input finished now (including right-reflected tail frames).
     #[inline]
     pub fn num_frames_flushed(&self) -> usize {
-        FbankBank::num_frames_flushed(self.samples.len())
+        FbankBank::num_frames_flushed(self.num_samples())
     }
 
     /// Slice of already-ready frames `start_frame .. start_frame + count` (`count * 80` floats).
@@ -336,7 +329,7 @@ impl OnlineFbank {
             let mut buf = [Complex::new(0.0f32, 0.0); PADDED_WINDOW_SIZE];
             let mut power = [0.0f32; HALF_FFT];
             for f in tail_start..flushed {
-                self.bank.compute_frame(&self.samples, f, &mut buf, &mut scratch, &mut power, &mut out);
+                self.bank.compute_frame(&self.samples, f - self.sample_origin, &mut buf, &mut scratch, &mut power, &mut out);
             }
         }
 

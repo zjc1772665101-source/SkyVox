@@ -22,24 +22,32 @@ fn direct2d_contact_sheets() {
         who: who.into(), text: text.into(), detail: detail.into(), tone: tone.into(),
     });
     let (w, h) = (k(crate::seat::WIDTH, scale), k(640.0, scale));
-    let mut log = vec![0; (w * h * 4) as usize];
-    let chat = crate::chat::Chat::new(&crate::win::paint::Gdi, scale);
-    assert_eq!(chat.draw(&mut log, w, h, &lines, 0), 0);
-    let side = w as usize + 48;
-    let mut sheet = Vec::new();
-    for y in 0..h as usize + 48 {
-        for bg in [[255u16; 3], [24, 18, 18]] {
-            for x in 0..side {
-                let p = if (24..side - 24).contains(&x) && (24..h as usize + 24).contains(&y) {
-                    let start = ((y - 24) * w as usize + x - 24) * 4;
-                    &log[start..start + 4]
-                } else { &[0; 4][..] };
-                composite(&mut sheet, p, bg);
+    for (skin, ocean, file) in [
+        (crate::settings::UiSkin::Ascii, false, "chat-150.png"),
+        (crate::settings::UiSkin::LiquidGlass, true, "glass-chat-150.png"),
+        (crate::settings::UiSkin::LiquidGlass, false, "glass-chat-no-ocean-150.png"),
+    ] {
+        let mut log = vec![0; (w * h * 4) as usize];
+        let chat = crate::chat::Chat::with_skin_ocean(&crate::win::paint::Gdi, scale, skin, ocean);
+        assert_eq!(chat.draw(&mut log, w, h, &lines, 0), 0);
+        let side = w as usize + 48;
+        let total_h = h as usize + 48;
+        let mut sheet = Vec::new();
+        for y in 0..total_h {
+            for col in 0..3 {
+                for x in 0..side {
+                    let bg = preview_bg(col, x, y, side, total_h);
+                    let p = if (24..side - 24).contains(&x) && (24..h as usize + 24).contains(&y) {
+                        let start = ((y - 24) * w as usize + x - 24) * 4;
+                        &log[start..start + 4]
+                    } else { &[0; 4][..] };
+                    composite(&mut sheet, p, bg);
+                }
             }
         }
+        let frame = Frame::new(side * 3, total_h, sheet).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join(file), crate::picture::png(&frame).unwrap()).unwrap();
     }
-    let frame = Frame::new(side * 2, h as usize + 48, sheet).unwrap();
-    std::fs::write(std::path::Path::new(&dir).join("chat-150.png"), crate::picture::png(&frame).unwrap()).unwrap();
     let mut surface = D2dSurface::new().unwrap();
     let dib = Dib::new(k(STAGE_WIDTH, scale), k(STAGE_HEIGHT, scale)).unwrap();
     let wa = WorkArea { left: 0.0, top: 0.0, width: 1920.0, height: 1080.0 };
@@ -50,6 +58,8 @@ fn direct2d_contact_sheets() {
     };
     let providers = serde_json::json!({
         "name": snap.model_name, "use": "chatgpt", "groups": [],
+        "reasoning":"medium", "speed":"priority",
+        "background_model":{"provider":"","model":""}, "background_reasoning":"high",
         "account": {"signed_in":true, "email":"demo@example.com"}
     });
     snap.models = std::sync::Arc::new(crate::model_menu::entries(providers.as_object().unwrap()));
@@ -80,44 +90,85 @@ fn direct2d_contact_sheets() {
         }, armed: true, hold_progress: 0.63 },
     ];
     let hub = [IslandMode::Hub];
-    for (name, modes, page) in [
-        ("states", states.as_slice(), HubPage::Main),
-        ("cards", cards.as_slice(), HubPage::Main),
-        ("hub", hub.as_slice(), HubPage::Main),
-        ("more", hub.as_slice(), HubPage::More),
-        ("models", hub.as_slice(), HubPage::Models),
+    for (skin, ocean, prefix, extra_hub_only) in [
+        (crate::settings::UiSkin::Ascii, false, "", false),
+        (crate::settings::UiSkin::LiquidGlass, true, "glass-", false),
+        (crate::settings::UiSkin::LiquidGlass, false, "glass-no-ocean-", true),
     ] {
-        snap.nav.page = page;
-        let mut pixels = Vec::new();
-        let margin = k(16.0, scale) as usize;
-        let width = dib.w as usize - 2 * margin;
-        for mode in modes {
-            snap.listening = matches!(mode, IslandMode::Listening { .. });
-            snap.always = !matches!(mode, IslandMode::Idle { .. } | IslandMode::Working { .. });
-            let stage = StageGeometry::compute(None, mode_target_size(mode), wa);
-            let cap = stage.capsule_local;
-            let mut ctx = RenderContext {
-                dirty: None, mode, hub_snap: &snap, stage, scale, phase: 0.74,
-                wave_bars: [0.22, 0.55, 0.92, 0.69, 0.35, 0.61, 1.0, 0.47, 0.24],
-                caption_stable: "把今天的会议纪要", caption_live: "整理成表格",
-                hovered: UpgradedHit::None, pressed: UpgradedHit::None, master_alpha: 1.0,
-                hover_hint: false, text_fade_in: 1.0, reduced_motion: false,
-            };
-            surface.paint(&dib, &ctx).unwrap();
-            ctx.dirty = Some(dirty_rect_for_capsule(Some(cap), cap, scale, dib.w, dib.h));
-            surface.paint(&dib, &ctx).unwrap();
-            let rows = k(cap.y + cap.h + 32.0, scale) as usize;
-            for row in dib.pixels().chunks_exact(dib.w as usize * 4).take(rows) {
-                for bg in [[255u16; 3], [24, 18, 18]] {
-                    for px in row[margin * 4..][..width * 4].chunks_exact(4) {
-                        composite(&mut pixels, px, bg);
+        snap.skin = skin;
+        snap.glass_ocean = ocean;
+        let sets: &[(&str, &[IslandMode], HubPage)] = if extra_hub_only {
+            &[("hub", hub.as_slice(), HubPage::Main)]
+        } else {
+            &[
+                ("states", states.as_slice(), HubPage::Main),
+                ("cards", cards.as_slice(), HubPage::Main),
+                ("hub", hub.as_slice(), HubPage::Main),
+                ("more", hub.as_slice(), HubPage::More),
+                ("models", hub.as_slice(), HubPage::Models),
+                ("effort", hub.as_slice(), HubPage::Models),
+            ]
+        };
+        for &(name, modes, page) in sets {
+            snap.nav = Default::default();
+            snap.nav.page = page;
+            if name == "effort" {
+                let idx = snap.models.iter().position(|entry| matches!(entry,
+                    crate::model_menu::Entry::Sub { entries, .. } if entries.iter().any(|item|
+                        matches!(item, crate::model_menu::Entry::Item {act: Some(Act::Post(e)), ..}
+                            if e["kind"] == "background_reasoning")))).unwrap();
+                snap.navigate(HubHit::Model(idx));
+            }
+            let mut pixels = Vec::new();
+            let margin = k(16.0, scale) as usize;
+            let width = dib.w as usize - 2 * margin;
+            for mode in modes {
+                snap.listening = matches!(mode, IslandMode::Listening { .. });
+                snap.always = !matches!(mode, IslandMode::Idle { .. } | IslandMode::Working { .. });
+                let stage = StageGeometry::compute(None, mode_target_size(mode), wa);
+                let cap = stage.capsule_local;
+                let mut ctx = RenderContext {
+                    dirty: None, mode, hub_snap: &snap, stage, scale, phase: 0.74,
+                    wave_bars: [0.22, 0.55, 0.92, 0.69, 0.35, 0.61, 1.0, 0.47, 0.24],
+                    caption_stable: "把今天的会议纪要", caption_live: "整理成表格",
+                    hovered: UpgradedHit::None, pressed: UpgradedHit::None, master_alpha: 1.0,
+                    hover_hint: false, text_fade_in: 1.0, reduced_motion: false,
+                };
+                surface.paint(&dib, &ctx).unwrap();
+                ctx.dirty = Some(dirty_rect_for_capsule(Some(cap), cap, scale, dib.w, dib.h));
+                surface.paint(&dib, &ctx).unwrap();
+                let rows = k(cap.y + cap.h + 32.0, scale) as usize;
+                for (ry, row) in dib.pixels().chunks_exact(dib.w as usize * 4).take(rows).enumerate() {
+                    for col in 0..3 {
+                        for (rx, px) in row[margin * 4..][..width * 4].chunks_exact(4).enumerate() {
+                            let bg = preview_bg(col, rx, ry, width, rows);
+                            composite(&mut pixels, px, bg);
+                        }
                     }
                 }
             }
+            let frame = Frame::new(width * 3, pixels.len() / (width * 12), pixels).unwrap();
+            let path = std::path::Path::new(&dir).join(format!("{prefix}{name}-150.png"));
+            std::fs::write(path, crate::picture::png(&frame).unwrap()).unwrap();
         }
-        let frame = Frame::new(width * 2, pixels.len() / (width * 8), pixels).unwrap();
-        let path = std::path::Path::new(&dir).join(format!("{name}-150.png"));
-        std::fs::write(path, crate::picture::png(&frame).unwrap()).unwrap();
+    }
+}
+
+/// Three realistic backdrops (BGR channel order matching `Frame`) for visual QA:
+/// pure white web page, vibrant ocean-blue desktop wallpaper, and dark app.
+fn preview_bg(col: usize, x: usize, y: usize, w: usize, h: usize) -> [u16; 3] {
+    match col {
+        0 => [248, 250, 252],
+        1 => {
+            let u = x as f64 / w.max(1) as f64;
+            let v = y as f64 / h.max(1) as f64;
+            let wave = ((u * 4.2 + v * 2.6).sin() * 0.5 + 0.5).powf(1.2);
+            let r = (18.0 + 52.0 * (1.0 - v) * wave + 28.0 * u).clamp(0.0, 255.0) as u16;
+            let g = (92.0 + 114.0 * (0.40 + 0.60 * wave) * (0.55 + 0.45 * v)).clamp(0.0, 255.0) as u16;
+            let b = (186.0 + 66.0 * (1.0 - 0.25 * u) * (0.45 + 0.55 * wave)).clamp(0.0, 255.0) as u16;
+            [b, g, r]
+        }
+        _ => [28, 22, 20],
     }
 }
 
