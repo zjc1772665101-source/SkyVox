@@ -161,11 +161,11 @@ SkyVox 拒绝臃肿的 Electron 悬浮壳，采用纯 Rust + **Direct2D** 自研
 ### 方式 A：开箱即用 Release 下载（推荐）
 
 1. 前往 [**Releases 最新版本**](https://github.com/zjc1772665101-source/SkyVox/releases/latest)，按需任选以下安装包：
-   - **一键安装程序 · 内置 X-ASR 离线模型（推荐）**：下载 **`SkyVox-v1.0.1-Setup.exe`** 双击安装。已内置 **X-ASR 离线 INT8** 模型（`models\zipformer-offline`，**71.6 ms / 0 显存双向高精度开箱即用**），免管理员权限，自动创建带 SkyVox 图标的桌面与开始菜单快捷方式、可选开机自启、默认零黑框静默启动。
-   - **轻量绿色便携包（不含模型）**：下载 **`SkyVox-v1.0.1-windows-x64.zip`**，解压至任意目录（例如 `%LOCALAPPDATA%\Programs\SkyVox`），双击 **`Launch-SkyVox.vbs`** 零黑框启动到系统托盘（同时也是内置自动更新器用于原地快速升级程序的轻量包，不会覆盖你已有的本地模型）。
-2. *(可选)* 对照 **`SkyVox-v1.0.1-SHA256SUMS.txt`** 核验安装包哈希：
+   - **一键安装程序 · 内置 X-ASR 离线模型（推荐）**：下载 **`SkyVox-v1.0.2-Setup.exe`** 双击安装。已内置 **X-ASR 离线 INT8** 模型（`models\zipformer-offline`，**71.6 ms / 0 显存双向高精度开箱即用**），免管理员权限，自动创建带 SkyVox 图标的桌面与开始菜单快捷方式、可选开机自启、默认零黑框静默启动。
+   - **轻量绿色便携包（不含模型）**：下载 **`SkyVox-v1.0.2-windows-x64.zip`**，解压至任意目录（例如 `%LOCALAPPDATA%\Programs\SkyVox`），双击 **`Launch-SkyVox.vbs`** 零黑框启动到系统托盘（同时也是内置自动更新器用于原地快速升级程序的轻量包，不会覆盖你已有的本地模型）。
+2. *(可选)* 对照 **`SkyVox-v1.0.2-SHA256SUMS.txt`** 核验安装包哈希：
    ```powershell
-   Get-FileHash .\SkyVox-v1.0.1-Setup.exe -Algorithm SHA256
+   Get-FileHash .\SkyVox-v1.0.2-Setup.exe -Algorithm SHA256
    ```
 3. 运行 `.\skyvox.exe login`（或在 **顶部灵动岛 → 更多设置 → 模型与服务商** 中）登录 ChatGPT 套餐，或配置 Claude / DeepSeek / Gemini / OpenAI / 本地大模型服务。
 4. 随时在 **更多设置** 中一键切换 `X-ASR 离线` / `X-ASR 流式` / `Qwen3 GPU` / `自定义 API`，或点击 **检查更新** 体验内置的 **SHA-256 强校验一键升级**。

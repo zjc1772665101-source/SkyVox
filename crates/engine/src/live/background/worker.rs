@@ -115,6 +115,12 @@ fn offline(t: &str) -> bool {
     )
 }
 fn web(t: &str) -> bool {
+    // "检查一下" means inspect, not a request to search the web.
+    let normalized;
+    let t = if t.contains("检查") {
+        normalized = t.replace("检查", "检视");
+        normalized.as_str()
+    } else { t };
     !offline(t)
         && any(
             t,
@@ -167,6 +173,7 @@ pub(super) fn candidate(t: &str) -> bool {
             "文件夹",
             "窗口",
             "点击",
+            "点开",
             "输入",
             "打开",
             "发送",
@@ -619,6 +626,9 @@ mod tests {
         assert!(search_url("查一下行情", "other").is_none());
         assert!(negative("不要在后台帮我写报告"));
         assert!(!candidate("打开我的窗口"));
+        assert!(!candidate("帮我点开第二个标签并检查一下"));
+        assert!(!web("检查一下第二个标签"));
+        assert!(web("检查一下结果，再上网查一下相关资料"));
         assert_eq!(
             window_request("操作 记事本，点击文件，然后点击新建").unwrap(),
             ("记事本".into(), vec!["点击新建".into(), "点击文件".into()])

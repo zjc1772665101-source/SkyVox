@@ -257,6 +257,11 @@ fn control_center_wave_b_controls_hit_test_in_both_skins() {
             (HubHit::RunDiagnostics, HubAction::RunDiagnostics),
             (HubHit::StopBgJobs, HubAction::StopBgJobs),
         ] {
+            // Audio feedback now sits beside speech recognition at the top.
+            snap.nav.scroll = if matches!(hit, HubHit::ToggleEarcons | HubHit::ToggleTts) {
+                0.0
+            } else { layout.max_scroll };
+            layout.resize(w, h, snap.nav.scroll);
             let row = layout
                 .rows
                 .iter()
@@ -265,7 +270,7 @@ fn control_center_wave_b_controls_hit_test_in_both_skins() {
             let r = row.rect;
             assert!(
                 r.y >= layout.viewport.y && r.y + r.h <= layout.viewport.y + layout.viewport.h,
-                "skin={skin:?} hit={hit:?} should be inside viewport at bottom scroll"
+                "skin={skin:?} hit={hit:?} should be inside its settings viewport"
             );
             assert_eq!(
                 hit_test_mode(r.x + r.w * 0.5, r.y + r.h * 0.5, w, h, &IslandMode::Hub, &snap),
