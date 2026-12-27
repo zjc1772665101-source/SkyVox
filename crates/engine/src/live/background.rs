@@ -45,6 +45,7 @@ impl Shared {
 }
 
 pub(super) struct PendingJob {
+    memory: kalino_base::memory::personal::Request,
     number: u64,
     speak_result: bool,
     window: Option<(String,serde_json::Value)>,
@@ -215,7 +216,7 @@ impl Live {
         };
         self.job_number += 1;
         let speak_result = ["告诉我","读给我","念给我","汇报","播报","tell me","read aloud"].iter().any(|w|task.contains(w));
-        Ok(PendingJob { number:self.job_number, speak_result, handle, title, progress, window, started, reported:false, model_name, effort, quiet, planner, remaining, acting:false, last_phase:String::new() })
+        Ok(PendingJob { memory:kalino_base::memory::personal::Request::new(task), number:self.job_number, speak_result, handle, title, progress, window, started, reported:false, model_name, effort, quiet, planner, remaining, acting:false, last_phase:String::new() })
     }
 
     pub(super) fn stop_one_job(&mut self, number: u64) -> String {
@@ -340,6 +341,7 @@ impl Live {
                                 continue;
                             }
                             self.background_reply(localized("窗口已变化，已停止后续步骤。","Window changed. Remaining steps stopped.").into());
+                            job.memory.done("后台");
                             continue;
                         }
                         let action = self.s.background.take_answer(id).and_then(|s|serde_json::from_str(&s).ok());
@@ -391,6 +393,7 @@ impl Live {
                     } else { localized("后台任务有新反馈，请查看。","Background update available.").into() } });
             }
             self.background_reply(format!("{} · {msg}",job.description()));
+            if state!=JobState::Cancelled {job.memory.done("后台")}
         }
         if changed { self.publish_jobs(); }
     }

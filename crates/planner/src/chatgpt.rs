@@ -690,6 +690,9 @@ impl Format for ChatGPT {
         let mut a = Asked::new();
         a.insert("instructions".into(), json!(sys));
         a.insert("items".into(), json!([user(vec![text(&req.user_text())])]));
+        if req.request.starts_with("memory-") && req.max_tokens > 0 {
+            a.insert("max_tokens".into(), json!(req.max_tokens));
+        }
         a.insert("tools".into(), json!([]));
         a.insert("effort".into(), json!(effort));
         Some(a)

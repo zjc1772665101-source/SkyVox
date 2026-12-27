@@ -335,6 +335,7 @@ fn search_url(task: &str, query: &str) -> Option<String> {
 }
 
 struct Worker {
+    project: Option<String>,
     task: String,
     instructions: String,
     planner: Arc<dyn Planner>,
@@ -357,6 +358,9 @@ impl Worker {
         self.check()?;
         let mut system = system;
         kalino_base::instructions::append(&mut system, &self.instructions);
+        if let Some(project)=self.project.as_deref(){
+            system.push_str(&kalino_base::memory::personal::scoped_context(&self.task,kalino_base::memory::personal::local(&planner.address()),&format!("后台 {id}"),Some(project)));
+        }
         let req = TextPlanRequest {
             request: id.into(),
             system,
@@ -504,6 +508,7 @@ impl Live {
         let stop = Arc::new(AtomicBool::new(false));
         let router = route.then(|| self.s.planner());
         let worker = Worker {
+            project: kalino_base::memory::personal::running().then(||kalino_base::memory::personal::read(|s|s.cfg.active().then(||s.cfg.project.clone())).ok().flatten()).flatten(),
             task: task.into(),
             instructions: kalino_base::instructions::current(),
             planner: planner.clone(),
@@ -586,6 +591,7 @@ mod tests {
         });
         let make = |name: &str| Arc::new(VLMPlanner::new(Settings::new(&url, name))) as Arc<dyn Planner>;
         let mut worker = Worker {
+            project: None,
             task: "帮我搜索 Rust lang".into(),
             instructions: "先给结论，再给依据。".into(),
             planner: make("independent"),

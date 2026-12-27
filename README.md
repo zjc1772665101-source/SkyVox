@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 11 x64" />
   <img src="https://img.shields.io/badge/Written%20in-Rust%20Native-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Native" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2EA043?style=flat-square" alt="License Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/Tests-170%2B%20Passing-F59E0B?style=flat-square" alt="Tests 170+ Passing" />
+  <img src="https://img.shields.io/badge/Tests-396%20Passing-F59E0B?style=flat-square" alt="Tests 396 Passing" />
 </p>
 
 <h3 align="center">
@@ -38,6 +38,8 @@ Say **"pause the video"** while a browser is playing audio over your speakers. S
 ---
 
 ## Core Capabilities
+
+**New in v1.0.3** — Open **Control Center → More settings → Memory & personalization** to review saved memories, select a summarizer and combine triggers. Defaults include session exit, 21:00 local time and 20 queued turns. Per-task summarization is off. Cloud summaries and remote memory use are allowed by default. Review both switches under Privacy before using sensitive data.
 
 | Pillar | What SkyVox Delivers |
 | --- | --- |
@@ -161,11 +163,11 @@ Measured on the same Windows 11 machine (**Intel Core i9-13900HX · NVIDIA RTX 5
 ### Option A — Ready-to-Run Windows 11 Release *(Recommended)*
 
 1. Go to the [**Latest Release**](https://github.com/zjc1772665101-source/SkyVox/releases/latest) and choose either package:
-   - **Installer with X-ASR Offline Built In *(Recommended)***: Download **`SkyVox-v1.0.2-Setup.exe`** and double-click to install. Bundles the **X-ASR Offline INT8** model (`models\zipformer-offline`, **71.6 ms** median, **0 MB VRAM** ready out of the box), requires no admin rights, creates desktop &amp; Start Menu shortcuts with the SkyVox icon, and launches silently into the system tray.
-   - **Lightweight Portable ZIP *(No Bundled Models)***: Download **`SkyVox-v1.0.2-windows-x64.zip`**, extract to any folder (e.g. `%LOCALAPPDATA%\Programs\SkyVox`), and double-click **`Launch-SkyVox.vbs`** for silent tray launch (also used by the built-in auto-updater for fast in-place binary upgrades without re-downloading models).
-2. *(Optional)* Verify file integrity against **`SkyVox-v1.0.2-SHA256SUMS.txt`**:
+   - **Installer with X-ASR Offline Built In *(Recommended)***: Download **`SkyVox-v1.0.3-Setup.exe`** and double-click to install. Bundles the **X-ASR Offline INT8** model (`models\zipformer-offline`, **71.6 ms** median, **0 MB VRAM** ready out of the box), requires no admin rights, creates desktop &amp; Start Menu shortcuts with the SkyVox icon, and launches silently into the system tray.
+   - **Lightweight Portable ZIP *(No Bundled Models)***: Download **`SkyVox-v1.0.3-windows-x64.zip`**, extract to any folder (e.g. `%LOCALAPPDATA%\Programs\SkyVox`), and double-click **`Launch-SkyVox.vbs`** for silent tray launch (also used by the built-in auto-updater for fast in-place binary upgrades without re-downloading models).
+2. *(Optional)* Verify file integrity against **`SkyVox-v1.0.3-SHA256SUMS.txt`**:
    ```powershell
-   Get-FileHash .\SkyVox-v1.0.2-Setup.exe -Algorithm SHA256
+   Get-FileHash .\SkyVox-v1.0.3-Setup.exe -Algorithm SHA256
    ```
 3. Run `.\skyvox.exe login` (or open **Dynamic Island → More settings → Models and providers**) to sign in to ChatGPT or configure Claude / DeepSeek / Gemini / OpenAI / a local server.
 4. Open **More settings** anytime to switch between `X-ASR Stream` / `X-ASR Offline` / `Qwen3 GPU` / `Custom API`, or click **Check for updates** for a **SHA-256 verified** one-click upgrade.
@@ -256,11 +258,11 @@ flowchart LR
 
 ### Quality Verification
 
-- **170+ automated tests passing** (`0 warnings`, `0 failures`):
-  - `client/win`: **71 passed** (including 10-state warmed Direct2D 0-heap-allocation verification, ASCII visual geometry, and Control Center hit-testing)
-  - Core workspace: **67 passed** (`fast_cmd`, `hybrid`, `skyvox_cli`, `remote_stt`, `safety`, `places`)
-  - `crates/voice`: **26 passed** (Zipformer2 streaming/offline, Qwen3 CUDA `IoBinding` KV residency, AEC3 states, async finalization cancel)
-  - `crates/agent`: **6 passed** (QPC hardware timestamp duplex alignment &amp; menus)
+- **396 tests passed, 5 environment-dependent checks skipped** (`0 warnings`, `0 failures`):
+  - `client/win`: **117 passed** (including 10-state warmed Direct2D 0-heap-allocation verification, ASCII visual geometry, and Control Center hit-testing)
+  - Core workspace: **187 passed** (`fast_cmd`, `hybrid`, `skyvox_cli`, `remote_stt`, `safety`, `places`)
+  - `crates/voice`: **49 passed** (Zipformer2 streaming/offline, Qwen3 CUDA `IoBinding` KV residency, AEC3 states, async finalization cancel)
+  - `crates/agent`: **43 passed** (QPC hardware timestamp duplex alignment &amp; menus)
 
 ---
 
@@ -270,7 +272,7 @@ flowchart LR
 
 - **100% On-Device Transcription**: Once model weights are cached locally, `X-ASR Streaming`, `X-ASR Offline`, and local `Qwen3-ASR` transcribe entirely on your PC with zero audio leaving the machine.
 - **Secret Hygiene**: Custom STT API keys are masked in the UI and passed strictly via a process-scoped environment variable (`SKYVOX_CUSTOM_STT_KEY`) — never exposed on process command lines.
-- **Cloud Planner Choice**: If you select a cloud planner (ChatGPT, Claude, DeepSeek, Gemini, OpenAI), transcripts and screen context for complex tasks are sent to that provider. For a fully air-gapped workflow, pair local X-ASR with a local OpenAI-compatible server (`Ollama` / `llama.cpp` / `vLLM` / `LM Studio`).
+- **Cloud planners** can receive transcripts and screen context. Memory is stored locally, but cloud summarization can send queued requests to a remote model. Remote recall can send selected memories to a planner and hotwords to a speech provider. To keep these inputs local, disable both memory permissions and select local speech, main and background models.
 
 ### License & Attribution
 

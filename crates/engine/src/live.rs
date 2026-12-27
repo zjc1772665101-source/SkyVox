@@ -972,6 +972,8 @@ impl Shared {
         lock(&self.windows).clone()
     }
 
+    pub fn memory_busy(&self)->bool { self.background.list_jobs().iter().any(|j|j.state.active()) }
+
     /// How the core stood when the main thread last handed it an event.
     pub fn core_state(&self) -> CoreState {
         lock(&self.core).clone()
@@ -2871,6 +2873,7 @@ struct Unhear {
 
 /// The run: the core on the main thread, the workers on theirs.
 pub struct Live {
+    memory_request: kalino_base::memory::personal::Request,
     jobs: Vec<background::PendingJob>,
     job_number: u64,
     background_voice: Option<f64>,
@@ -2994,7 +2997,7 @@ impl Live {
             clock: clock.clone(),
         });
         let wall = clock.wall();
-        Ok(Live { jobs: Vec::new(), job_number: 0, background_voice: None, feedback: Default::default(), preferences:setup.preferences, s, core, timers: BinaryHeap::new(), n: 0, pending: Arc::default(), talking: 0,
+        Ok(Live { memory_request: Default::default(), jobs: Vec::new(), job_number: 0, background_voice: None, feedback: Default::default(), preferences:setup.preferences, s, core, timers: BinaryHeap::new(), n: 0, pending: Arc::default(), talking: 0,
                   doing: (String::new(), 0.0), planners: vec![planner], says: Vec::new(), wall,
                   prefill: setup.prefill && setup.mode != kalino_base::protocol::InteractionMode::Dictation, hold_by_ear: setup.hold_by_ear, resting: false,
                   context: Default::default(), scroll_scope: None, current_scroll_container: String::new(), fast_cmd: setup.fast_cmd })
@@ -3277,7 +3280,7 @@ impl Live {
                 self.answered(&answers);
                 match answers {
                     Event::Speech(w) if self.prefill && self.s.mode() != InteractionMode::Dictation &&
-                        self.background_voice.is_none() && !background::reserved(&w.text) && w.lull && !w.r#final && !kalino_voice::words::filler(&w.text) => self.read_ahead(&w.text),
+                        self.background_voice.is_none() && !kalino_base::memory::personal::reserved(&w.text) && !background::reserved(&w.text) && w.lull && !w.r#final && !kalino_voice::words::filler(&w.text) => self.read_ahead(&w.text),
                     Event::Began(b) => self.s.show_begun(&b.request),
                     _ => {}
                 }
@@ -3645,7 +3648,26 @@ impl Live {
         }
     }
 
-    pub fn deliver(&mut self, ev: Event) {
+    pub fn deliver(&mut self, mut ev: Event) {
+        use kalino_base::memory::personal;
+        if personal::running() {
+            if let Event::Speech(w)=&mut ev {
+                if !w.r#final && personal::reserved(&w.text){return}
+                if w.r#final && !personal::reserved(&w.text) && self.s.mode()==InteractionMode::Dictation {
+                    if let Ok(corrected)=personal::read(|s|s.correct(&w.text)){w.text=corrected}
+                }
+            }
+            if self.s.mode()!=InteractionMode::Dictation {
+                let input=match &ev{Event::Typed(w)=>Some((w.t,&w.text,true)),Event::Speech(w) if w.r#final=>Some((w.t,&w.text,false)),_=>None};
+                if let Some((t,text,typed))=input {
+                    if let Some(reply)=personal::command(text){
+                        self.memory_request=Default::default();
+                        self.local_reply(t,"[记忆管理]",typed,&self.local_action("memory",String::new()),"memory",&reply);
+                        return
+                    }
+                }
+            }
+        }
         self.feedback.input(&ev, &self.s);
         if matches!(&ev, Event::Control(c) if matches!(c.kind.as_str(), "cancel" | "stop" | "halt")) {
             self.stop_jobs();
@@ -3716,11 +3738,28 @@ impl Live {
             let always = self.s.always.load(Ordering::SeqCst);
             self.core.set_hold(if always { hold } else { 0.0 });
         }
+        let input=match &ev{Event::Typed(w)=>Some(w.text.as_str()),Event::Speech(w) if w.r#final=>Some(w.text.as_str()),_=>None};
+        if let Some(t) = input {
+            // Dictation is private text, even if it looks like an assistant request.
+            self.memory_request = if self.s.mode() == InteractionMode::Dictation {
+                Default::default()
+            } else {
+                personal::Request::new(t)
+            };
+        }
         if self.try_fast_cmd(&ev) {
+            std::mem::take(&mut self.memory_request).done("前台快捷");
             return;
         }
         let effects = self.core.handle(ev);
-        *lock(&self.s.core) = self.core.state();
+        let state=self.core.state();
+        match state.status.as_str(){
+            "stuck" if state.asked=>(),
+            "done"|"replied"|"stuck"|"stopped"=>std::mem::take(&mut self.memory_request).done("前台"),
+            "cancelled"|"halted"=>self.memory_request=Default::default(),
+            _=>()
+        }
+        *lock(&self.s.core) = state;
         for e in effects {
             self.effect(e);
         }

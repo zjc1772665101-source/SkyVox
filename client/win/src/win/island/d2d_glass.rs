@@ -1553,7 +1553,7 @@ impl D2dSurface {
                 16.0
             } else if row.hit == Some(HubHit::CheckUpdate) {
                 76.0
-            } else if matches!(row.hit, Some(HubHit::Models | HubHit::EditInstructions)) {
+            } else if matches!(row.hit, Some(HubHit::Models | HubHit::Memory | HubHit::EditInstructions)) {
                 r.w * 0.49
             } else if row.detail.is_empty() {
                 0.0

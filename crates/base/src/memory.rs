@@ -72,3 +72,5 @@ macro_rules! stored {
 }
 stored!(UserPreferences, "preferences.json");
 stored!(AppRecipes, "recipes.json");
+
+pub mod personal;

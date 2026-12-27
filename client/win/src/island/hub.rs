@@ -296,6 +296,7 @@ pub struct HubSnapshot {
     pub available_alt: [bool; 5],
     pub connected: bool,
     pub model_name: String,
+    pub memory_status: &'static str,
     pub provider_id: String,
     pub account_note: String,
     pub reasoning: ReasoningLevel,
@@ -338,6 +339,7 @@ impl Default for HubSnapshot {
             available_alt: [true; 5],
             connected: false,
             model_name: String::new(),
+            memory_status: "总结时间与隐私",
             provider_id: String::new(),
             account_note: String::new(),
             reasoning: ReasoningLevel::Low,
@@ -694,7 +696,7 @@ impl SettingsLayout {
         let add = |rows: &mut Vec<SettingRow>, y: &mut f64, hit, title: String, detail: String, checked, warning, is_note, h, gap| {
             let (h, gap) = if glass {
                 match hit {
-                    Some(HubHit::Models | HubHit::EditInstructions) => (30.0, 6.0),
+                    Some(HubHit::Models | HubHit::Memory | HubHit::EditInstructions) => (30.0, 6.0),
                     Some(HubHit::ResetHotkeys) => (24.0, 8.0),
                     Some(
                         HubHit::ToggleIsland
@@ -723,6 +725,8 @@ impl SettingsLayout {
                 let zh = lang::code() == "zh";
                 add(&mut rows, &mut y, Some(Models), lang::tr("Models and providers", &[]),
                     format!("{}  ›", snap.display_model()), false, false, false, 28.0, 3.0);
+                add(&mut rows, &mut y, Some(Memory), if zh { "记忆与个性化".into() } else { "Memory & personalization".into() },
+                    format!("{}  ›", snap.memory_status), false, false, false, 28.0, 3.0);
                 add(&mut rows, &mut y, Some(EditInstructions), if zh { "自定义指令".into() } else { "Custom instructions".into() },
                     if zh { "主助手与后台分身共用  ›".into() } else { "Shared preferences  ›".into() }, false, false, false, 28.0, 3.0);
                 add(&mut rows, &mut y, None, if zh { "语音识别与播报".into() } else { "Speech recognition and audio".into() },
@@ -1225,6 +1229,7 @@ impl SettingsLayout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HubHit {
     EditInstructions,
+    Memory,
     Close,
     MoreMenu,
     Back,
@@ -1262,6 +1267,7 @@ pub enum HubHit {
 #[derive(Clone, Debug, PartialEq)]
 pub enum HubAction {
     EditInstructions,
+    Memory,
     Close,
     Navigate(HubHit),
     SetAsrBackend(AsrBackend),
@@ -1375,6 +1381,7 @@ pub fn single_window_event(active: bool, hwnd: Option<u64>) -> Json {
 pub fn action_for_hit(hit: HubHit, snap: &HubSnapshot) -> HubAction {
     match hit {
         HubHit::Close => HubAction::Close,
+        HubHit::Memory => HubAction::Memory,
         HubHit::EditInstructions => HubAction::EditInstructions,
         HubHit::MoreMenu | HubHit::Back | HubHit::Models | HubHit::Model(_) => HubAction::Navigate(hit),
         HubHit::AsrBackend(backend) => HubAction::SetAsrBackend(backend),
@@ -1600,6 +1607,7 @@ pub fn hint_for_hit(hit: Option<HubHit>, snap: &HubSnapshot, zh: bool) -> &'stat
                 "Open side chat panel to view full history and steps"
             }
         }
+        Some(HubHit::Memory) => if zh { "管理自动记忆、总结时机、记忆库与本机/云端隐私" } else { "Manage auto memory, schedule, library and local/cloud privacy" },
         Some(HubHit::EditInstructions) => if zh {
             "编辑回答语言、格式和工作习惯。启用后随请求发给模型"
         } else { "Edit preferences shared with both models when enabled" },
@@ -2043,5 +2051,20 @@ impl HubLayout {
             return Some(HubHit::Quit);
         }
         None
+    }
+}
+
+
+#[test]
+fn memory_entry_is_actionable_on_both_skins() {
+    for skin in UiSkin::ALL {
+        let mut snap = HubSnapshot::default();
+        snap.skin = skin;
+        snap.nav.page = HubPage::More;
+        let layout = SettingsLayout::compute(520., 640., &snap);
+        let r = layout.rows.iter().find(|r| r.hit == Some(HubHit::Memory)).unwrap().rect;
+        assert_eq!(layout.hit_test(r.x + r.w/2., r.y + r.h/2.), Some(HubHit::Memory));
+        assert!(matches!(action_for_hit(HubHit::Memory, &snap), HubAction::Memory));
+        assert!(hint_for_hit(Some(HubHit::Memory), &snap, true).contains("云端"));
     }
 }

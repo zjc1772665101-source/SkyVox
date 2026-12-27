@@ -154,6 +154,46 @@ fn background_does_not_use_foreground_stream_or_history() {
 }
 
 #[test]
+fn memory_runtime_mock_isolated_and_restarts(){
+ use kalino_base::memory::personal as mem;
+ let Ok(stage)=std::env::var("SKYVOX_SYNTHETIC_STAGE")else{
+ let dir=std::env::temp_dir().join(format!("skyvox-synthetic-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+ for pass in ["write","recover"]{
+ let status=std::process::Command::new(std::env::current_exe().unwrap())
+ .env("XDG_DATA_HOME",&dir).env("XDG_CONFIG_HOME",&dir).env("SKYVOX_SYNTHETIC_STAGE",pass)
+ .args(["--exact","memory_runtime_mock_isolated_and_restarts"]).status().unwrap();
+ assert!(status.success());
+ }return
+ };
+ assert!(kalino_base::places::data().parent().unwrap().file_name().unwrap().to_string_lossy().starts_with("skyvox-synthetic-"));
+ if stage=="write"{
+ mem::update(|s|{s.cfg.task=false;s.cfg.session=true;s.cfg.smart=false;s.cfg.prompt="# 提炼合成数据".into()}).unwrap();
+ mem::start(||true,|_|("mock".into(),vec![]),|_|panic!("busy"));
+ mem::Request::new("我喜欢苹果").done("后台");
+ mem::Request::new("验证码 1234").done("前台");
+ mem::close();
+ let s=mem::snapshot().unwrap();assert_eq!(s.queue.len(),1);assert!(s.until>0);return
+ }
+ let reply=Reply{stop:"completed".into(),content:vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":r#"[{"kind":0,"text":"偏好水果苹果"}]"#}]})],..Default::default()};
+ let (client,calls)=ScriptedClient::new("mock",vec![reply]);
+ let planner=HostedPlanner::new(Box::new(client),ChatGPT::new(6),HostedSettings::default());
+ mem::start(||false,|_|("mock".into(),vec![]),move|job|{
+ let req=TextPlanRequest{request:"memory-synthetic".into(),system:job.system.clone(),prompt:job.prompt.clone(),effort:job.cfg.effort.clone(),max_tokens:job.limit as i64,..Default::default()};
+ Some(planner.plan_background(&req).unwrap().text)
+ });
+ for _ in 0..100{if mem::snapshot().unwrap().queue.is_empty(){break}thread::sleep(Duration::from_millis(50))}
+ assert!(mem::context("水果",false,"主助手").contains("偏好水果苹果"));
+ mem::update(|s| s.cfg.share=false).unwrap();
+ for channel in ["主助手","后台"]{assert!(mem::context("水果",false,channel).is_empty())}
+ for channel in ["主助手","后台"]{assert!(mem::context("水果",true,channel).contains("偏好水果苹果"))}
+ mem::close();assert_eq!(mem::snapshot().unwrap().items[0].uses,3);
+ let calls=calls.lock().unwrap();assert_eq!(calls.len(),1);let call=&calls[0];
+ assert_eq!(call["tools"],json!([]));assert_eq!(call["apart"],true);assert_eq!(call["effort"],"low");
+ assert!(call["instructions"].as_str().unwrap().contains("提炼合成数据"));
+ assert!(call["items"].to_string().contains("我喜欢苹果"));assert!(!call["items"].to_string().contains("验证码"));
+}
+
+#[test]
 fn chatgpt_zero_image_text_fast_path_has_no_images_or_desktop_tools() {
     let image = test_png_file("zero-img-chatgpt.png");
     let visual_reply = Reply {

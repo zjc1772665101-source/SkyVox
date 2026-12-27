@@ -1199,6 +1199,7 @@ impl Shared {
         let today = st.today.clone();
         let mut system = self.system(&today);
         kalino_base::instructions::append(&mut system, &kalino_base::instructions::current());
+        system.push_str(&kalino_base::memory::personal::context(&words.join(" "),kalino_base::memory::personal::local(&self.s.url),"主助手"));
         let mut msgs = vec![json!({"role": "system", "content": [{"type": "text", "text": system}]})];
         let mut first = 1usize;
         let n = st.turns.len();
@@ -2064,6 +2065,7 @@ impl Planner for VLMPlanner {
         let mut request = req.clone();
         if request.system.trim().is_empty() { request.system = TEXT_FAST_PATH_SYSTEM.into(); }
         kalino_base::instructions::append(&mut request.system, &kalino_base::instructions::current());
+        request.system.push_str(&kalino_base::memory::personal::context(&req.prompt,kalino_base::memory::personal::local(&self.address()),"主助手"));
         self.shared.plan_text(&request)
     }
 

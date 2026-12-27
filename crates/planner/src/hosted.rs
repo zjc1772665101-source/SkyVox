@@ -596,7 +596,10 @@ impl<F: Format> Shared<F> {
         let mut agg_metrics = RequestMetrics::default();
         let requested_effort = if settings.think == "off" { "off".to_string() } else { settings.effort.clone() };
         // Each request hears its own reply from the start.
-        let custom = kalino_base::instructions::current();
+        let mut custom = kalino_base::instructions::current();
+        if let Some(w)=req.transcript.last(){
+            custom.push_str(&kalino_base::memory::personal::context(&w.text,kalino_base::memory::personal::local(self.client.url()),&format!("主助手 {}",req.request)));
+        }
         let mut ask = |between: &[Value]| -> Result<Reply, Error> {
             let mut asked = {
                 let st = self.lock();
@@ -743,7 +746,11 @@ impl<F: Format> Shared<F> {
             asked.insert("service_tier".into(), Value::String("priority".into()));
         }
         // The background worker already attached its own snapshot at dispatch.
-        if !background { add_preferences(&mut asked, &kalino_base::instructions::current()); }
+        if !background {
+            let mut custom=kalino_base::instructions::current();
+            custom.push_str(&kalino_base::memory::personal::context(&req.prompt,kalino_base::memory::personal::local(self.client.url()),&format!("主助手 {}",req.request)));
+            add_preferences(&mut asked, &custom);
+        }
         if background && key == "items" { asked.insert("apart".into(), Value::Bool(true)); }
         let fallback_req_bytes = serde_json::to_vec(&asked).map_or(0, |b| b.len());
         let r = if background {

@@ -379,6 +379,27 @@ impl<P> Providers<P> {
     /// What the menu offers to pick a model from: the models of the provider in use (its list, or the one it is set
     /// to), then those of each provider with a list, then the one each other provider with all it needs is set to, the
     /// one in use ticked.
+    pub fn memory_model(&self, c:&kalino_base::memory::personal::Settings)->(String,Vec<String>){
+        let kind=self.using();
+        let models=self.models(&kind).unwrap_or_default().iter().filter_map(|v|Some(format!("{} / {}",v["provider"].as_str()?,v["model"].as_str()?))).collect::<Vec<_>>();
+        let (bg,name)=self.background_choice();
+        let selected=match c.model.as_str(){
+            "跟随后台" if !bg.is_empty()=>format!("{bg} / {name}"),
+            "跟随主模型"|"跟随后台"=>format!("{} / {}",kind,self.value(&kind,"model").unwrap_or_default()),
+            other=>other.into()
+        };
+        let local=selected.starts_with("server / ")&&self.value("server","url").is_ok_and(|url|kalino_base::memory::personal::local(&url));
+        (if (!local&&!c.cloud)||selected.starts_with(" / "){ "本地规则".into() }else{selected},models)
+    }
+
+    pub fn memory_config(&self, selected:&str)->Option<(String,Cfg)>{
+        let (kind,model)=selected.split_once(" / ")?;
+        if model.is_empty() || !self.catalog().ok()?.iter().any(|(k,_)| k==kind) {return None}
+        let mut cfg=self.config(kind).ok()?;
+        cfg.insert("model".into(),json!(model));
+        gaps(kind,&cfg,&self.plan_store,&self.store).ok()?.is_empty().then(||(kind.into(),cfg))
+    }
+
     fn models(&self, using: &str) -> Result<Vec<Value>, SettingsError> {
         let cat = self.catalog()?;
         let mut order: Vec<String> = Vec::new();

@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 11 x64" />
   <img src="https://img.shields.io/badge/Written%20in-Rust%20Native-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust Native" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2EA043?style=flat-square" alt="License Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/Tests-170%2B%20Passing-F59E0B?style=flat-square" alt="Tests 170+ Passing" />
+  <img src="https://img.shields.io/badge/Tests-396%20Passing-F59E0B?style=flat-square" alt="Tests 396 Passing" />
 </p>
 
 <h3 align="center">
@@ -38,6 +38,8 @@
 ---
 
 ## 核心功能
+
+**v1.0.3 新增记忆与个性化**。进入「控制中心 → 更多设置 → 记忆与个性化」，可管理记忆、选择总结模型、叠加多种总结时机。默认在退出会话、每天 21:00 或积满 20 轮时触发，不逐任务总结。默认允许云端总结和云端引用，处理敏感信息前请检查「隐私与策略」中的两个开关。[查看使用说明](https://github.com/zjc1772665101-source/SkyVox/blob/main/docs/WINDOWS_MEMORY_ZH.md)
 
 | 核心模块 | 设计亮点与实测表现 |
 | --- | --- |
@@ -161,11 +163,11 @@ SkyVox 拒绝臃肿的 Electron 悬浮壳，采用纯 Rust + **Direct2D** 自研
 ### 方式 A：开箱即用 Release 下载（推荐）
 
 1. 前往 [**Releases 最新版本**](https://github.com/zjc1772665101-source/SkyVox/releases/latest)，按需任选以下安装包：
-   - **一键安装程序 · 内置 X-ASR 离线模型（推荐）**：下载 **`SkyVox-v1.0.2-Setup.exe`** 双击安装。已内置 **X-ASR 离线 INT8** 模型（`models\zipformer-offline`，**71.6 ms / 0 显存双向高精度开箱即用**），免管理员权限，自动创建带 SkyVox 图标的桌面与开始菜单快捷方式、可选开机自启、默认零黑框静默启动。
-   - **轻量绿色便携包（不含模型）**：下载 **`SkyVox-v1.0.2-windows-x64.zip`**，解压至任意目录（例如 `%LOCALAPPDATA%\Programs\SkyVox`），双击 **`Launch-SkyVox.vbs`** 零黑框启动到系统托盘（同时也是内置自动更新器用于原地快速升级程序的轻量包，不会覆盖你已有的本地模型）。
-2. *(可选)* 对照 **`SkyVox-v1.0.2-SHA256SUMS.txt`** 核验安装包哈希：
+   - **一键安装程序 · 内置 X-ASR 离线模型（推荐）**：下载 **`SkyVox-v1.0.3-Setup.exe`** 双击安装。已内置 **X-ASR 离线 INT8** 模型（`models\zipformer-offline`，**71.6 ms / 0 显存双向高精度开箱即用**），免管理员权限，自动创建带 SkyVox 图标的桌面与开始菜单快捷方式、可选开机自启、默认零黑框静默启动。
+   - **轻量绿色便携包（不含模型）**：下载 **`SkyVox-v1.0.3-windows-x64.zip`**，解压至任意目录（例如 `%LOCALAPPDATA%\Programs\SkyVox`），双击 **`Launch-SkyVox.vbs`** 零黑框启动到系统托盘（同时也是内置自动更新器用于原地快速升级程序的轻量包，不会覆盖你已有的本地模型）。
+2. *(可选)* 对照 **`SkyVox-v1.0.3-SHA256SUMS.txt`** 核验安装包哈希：
    ```powershell
-   Get-FileHash .\SkyVox-v1.0.2-Setup.exe -Algorithm SHA256
+   Get-FileHash .\SkyVox-v1.0.3-Setup.exe -Algorithm SHA256
    ```
 3. 运行 `.\skyvox.exe login`（或在 **顶部灵动岛 → 更多设置 → 模型与服务商** 中）登录 ChatGPT 套餐，或配置 Claude / DeepSeek / Gemini / OpenAI / 本地大模型服务。
 4. 随时在 **更多设置** 中一键切换 `X-ASR 离线` / `X-ASR 流式` / `Qwen3 GPU` / `自定义 API`，或点击 **检查更新** 体验内置的 **SHA-256 强校验一键升级**。
@@ -256,11 +258,11 @@ flowchart LR
 
 ### 质量与回归验证
 
-- **170+ 项自动化测试全部通过**（`0 warnings`、`0 failures`）：
-  - `client/win`：**71 项通过**（含 10 态预热后 Direct2D 0 堆分配验证、ASCII 粒子几何与控制中心命中测试）
-  - 核心 workspace：**67 项通过**（`fast_cmd`、`hybrid`、`skyvox_cli`、`remote_stt`、`safety`、`places`）
-  - `crates/voice`：**26 项通过**（Zipformer2 流式/离线、Qwen3 CUDA `IoBinding` KV 常驻、AEC3 状态机、异步定稿取消）
-  - `crates/agent`：**6 项通过**（QPC 硬件时钟双工对齐与菜单交互）
+- **396 项测试通过，5 项依赖外部环境的测试跳过**（`0 warnings`、`0 failures`）：
+  - `client/win`：**117 项通过**（含 10 态预热后 Direct2D 0 堆分配验证、ASCII 粒子几何与控制中心命中测试）
+  - 核心 workspace：**187 项通过**（`fast_cmd`、`hybrid`、`skyvox_cli`、`remote_stt`、`safety`、`places`）
+  - `crates/voice`：**49 项通过**（Zipformer2 流式/离线、Qwen3 CUDA `IoBinding` KV 常驻、AEC3 状态机、异步定稿取消）
+  - `crates/agent`：**43 项通过**（QPC 硬件时钟双工对齐与菜单交互）
 
 ---
 
@@ -270,7 +272,7 @@ flowchart LR
 
 - **本地离线转写**：语音模型缓存完成后，`X-ASR 流式`、`X-ASR 离线` 与本地 `Qwen3-ASR` 均在你的 PC 本机完成语音识别，音频不离开本机。
 - **密钥安全隔离**：自定义语音 API 密钥在控制中心界面全程脱敏展示，运行时仅通过进程级环境变量（`SKYVOX_CUSTOM_STT_KEY`）传递，绝不出现在命令行参数中。
-- **规划模型可控**：选用云端规划模型（ChatGPT / Claude / DeepSeek / Gemini / OpenAI）时，复杂任务的转写文本与屏幕上下文会按需发往对应服务商；如需全程离线闭环，可将本地 X-ASR 搭配本地 OpenAI 兼容服务端（`Ollama` / `llama.cpp` / `vLLM` / `LM Studio`）使用。
+- **模型与记忆**。云端规划模型可接收转写文本和屏幕上下文。记忆库保存在本机，云端总结可向远程模型发送待总结请求，云端引用可向远程助手提供记忆、向远程语音服务提供热词。希望这些数据留在本机时，请关闭两项记忆云端权限，并为语音识别、主助手和后台分身选择本地模型。
 
 ### 开源许可与致谢
 

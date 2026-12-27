@@ -587,7 +587,24 @@ fn started(begun: Begun) -> i32 {
     let mut unopened = None;
     let hearer = match session.speech_source(voice) {
         SpeechSource::Disabled => None,
-        SpeechSource::Embedded => ears.map(Hearer::Here),
+        SpeechSource::Embedded => ears.map(|ears|{
+            // Resolve at utterance start so privacy and dictionary changes apply without restart.
+            let judges=ears.clone();
+            let local=session.stt.url.is_empty()||kalino_base::memory::personal::local(&session.stt.url);
+            let recognizer=ears.recognizer.as_ref().map(|_|{
+                let ears=ears.clone();
+                Box::new(move |context:&str,language:&str|{
+                    let recognize=ears.recognizer.as_ref().unwrap();
+                    let words=kalino_voice::words::hotwords(context);
+                    if !context.is_empty()&&words.is_empty(){return recognize(context,language)}
+                    let extra=kalino_base::memory::personal::read(|s|if local||s.cfg.share{s.hotwords()}else{vec![]}).unwrap_or_default();
+                    if extra.is_empty(){return recognize(context,language)}
+                    let combined=kalino_voice::words::context(extra.iter().chain(&words).map(String::as_str));
+                    recognize(if combined.len()<=4096{&combined}else{context},language)
+                }) as kalino_voice::gateway::Recognizer
+            });
+            Hearer::Here(Arc::new(Ears{recognizer,judges:Box::new(move ||(judges.judges)())}))
+        }),
         SpeechSource::Gateway(url) => Some(Hearer::At(url)),
     };
     let heard = match hearer {
@@ -743,6 +760,7 @@ fn run(r: Run) -> i32 {
         None => ((!o.text.is_empty()).then(|| Ask::Typed(o.text.clone())), o.then.iter().map(|t| Ask::Typed(t.clone())).collect()),
     };
     let result = live.run_asks(first, o.timeout, then, o.gap, listen);
+    kalino_base::memory::personal::close();
     over.store(true, Ordering::SeqCst);
     if let Some(served) = served {
         served.stop();
@@ -902,7 +920,36 @@ fn beside(r: &Run, live: &Live, terminal: &Arc<Terminal>, made: &Arc<Mutex<Vec<M
     } else {
         m
     };
-    menu::beside(Arc::new(Mutex::new(m)), over);
+    let m=Arc::new(Mutex::new(m));
+    if r.agent.is_some(){
+        use kalino_base::memory::personal;
+        let (catalog,models,shared)=(m.clone(),m.clone(),live.s.clone());
+        let (mut session,machine)=(r.session.clone(),r.machine.clone());
+        session.no_warm=true;
+        personal::start(move || {
+            let state=shared.core_state();
+            state.speaking||state.acting.is_some()||state.planning.is_some()||state.asked||state.status=="working"||shared.memory_busy()
+        },move |c|catalog.lock().unwrap_or_else(|e|e.into_inner()).memory_model(c),move |job|{
+            let (kind,cfg)={
+                let menu=models.lock().ok()?;
+                if menu.memory_model(&job.cfg).0!=job.model{return None}
+                menu.memory_config(&job.model)?
+            };
+            let planner=planner_for(&kind,&cfg,&session,machine.clone()).ok()?.planner;
+            if !job.cfg.cloud&&!personal::local(&planner.address()){return None}
+            if !personal::update(|s|s.cfg==job.cfg).ok()?{return None}
+            let req=kalino_planner::brief::TextPlanRequest{
+                request:format!("memory-{}",personal::now()),system:job.system.clone(),prompt:job.prompt.clone(),
+                effort:job.cfg.effort.clone(),max_tokens:job.limit as i64,..Default::default()
+            };
+            let reply=planner.plan_background(&req).ok()?;
+            job.usage=planner.calls().iter().filter(|call|call.request==req.request)
+                .map(|call|call.prompt_tokens.saturating_add(call.completion_tokens).max(0) as usize).sum();
+            job.attempts=reply.metrics.attempts.max(1) as usize;
+            (!matches!(reply.stop.as_str(),"length"|"max_tokens"|"max_output_tokens"|"content_filter"|"incomplete")&&reply.metrics.image_count==0).then_some(reply.text)
+        });
+    }
+    menu::beside(m, over);
 }
 
 /// How the menu beside a run hands it a model (`use_it`, the runtime's), and what it says there: each a line on the

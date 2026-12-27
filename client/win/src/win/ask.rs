@@ -286,6 +286,8 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
 }
 
 /// What the user typed or picked; None when they cancel.
+pub(super) mod personal;
+
 pub fn ask(q: &Question) -> Option<String> {
     ask_field(q, false)
 }
@@ -332,8 +334,9 @@ pub fn edit_instructions() {
 
 fn ask_field(q: &Question, multiline: bool) -> Option<String> {
     let k = |v: f64| (v * scale()).round() as i32;
-    let (width, pad) = (k(if multiline { 620.0 } else { 440.0 }), k(16.0));
-    let note_h = if multiline { k(78.0) } else if q.note.is_empty() { 0 } else { k(36.0) };
+    let memory=q.heading.starts_with("记忆");
+    let (width, pad) = (k(if multiline || memory { 620.0 } else { 440.0 }), k(16.0));
+    let note_h = if multiline || memory { k(78.0) } else if q.note.is_empty() { 0 } else { k(36.0) };
     let edit_h = if multiline { k(240.0).min((unsafe { GetSystemMetrics(SM_CYSCREEN) } - k(300.0)).max(k(80.0))) } else { k(20.0) };
     let height = k(154.0) + note_h + edit_h;
     unsafe {
@@ -347,7 +350,7 @@ fn ask_field(q: &Question, multiline: bool) -> Option<String> {
                                        WS_POPUP | WS_CAPTION | WS_SYSMENU, (sw - width) / 2, (sh - height) / 2, width,
                                        height, None, None, Some(instance), None) else { return None };
         dark_frame(hwnd);
-        if q.secret { let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE); }
+        if q.secret || memory { let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE); }
         let f = font(k(14.0));
         let child = |class: PCWSTR, text: &str, style: WINDOW_STYLE, r: (i32, i32, i32, i32), id: i32| {
             let c = CreateWindowExW(WINDOW_EX_STYLE(0), class, &HSTRING::from(text), WS_CHILD | WS_VISIBLE | style,
@@ -379,7 +382,7 @@ fn ask_field(q: &Question, multiline: bool) -> Option<String> {
             child(w!("EDIT"), &q.value, style, (pad, y, inner, k(20.0)), FIELD)
         } else {
             let c = child(w!("COMBOBOX"), "", WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-                          (pad, y, inner, k(200.0)), FIELD);
+                          (pad, y, inner, k(if memory {360.0}else{200.0})), FIELD);
             for (i, choice) in q.choices.iter().enumerate() {
                 let wide: Vec<u16> = choice.encode_utf16().chain([0]).collect();
                 SendMessageW(c, CB_ADDSTRING, None, Some(LPARAM(wide.as_ptr() as isize)));
@@ -393,7 +396,7 @@ fn ask_field(q: &Question, multiline: bool) -> Option<String> {
         let (bw, bh, by) = (k(if multiline { 144.0 } else { 90.0 }), k(30.0), y + edit_h + k(20.0));
         let btn = WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
         child(w!("BUTTON"), &lang::tr("Cancel", &[]), btn, (width - pad - bw - k(6.0), by, bw, bh), IDCANCEL_);
-        let ok = if multiline {
+        let ok = if multiline && q.heading.starts_with("记忆") { "保存".into() } else if multiline {
             let zh = lang::code() == "zh";
             child(w!("BUTTON"), if zh { "保存并停用" } else { "Save and pause" }, btn, (pad, by, bw, bh), IDPAUSE_);
             if zh { "保存并启用" } else { "Save and enable" }.to_string()
@@ -406,11 +409,15 @@ fn ask_field(q: &Question, multiline: bool) -> Option<String> {
             // Exercise native EDIT and button notifications before showing or activating the window.
             assert!(!IsWindowVisible(hwnd).as_bool());
             assert_eq!(field_text(hwnd), q.value);
-            assert_ne!(GetWindowLongW(field, GWL_STYLE) & ES_WANTRETURN, 0);
-            let end = q.value.encode_utf16().count() as usize;
-            SendMessageW(field, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
-            for unit in "\r新行".encode_utf16() {
-                SendMessageW(field, WM_CHAR, Some(WPARAM(unit as usize)), Some(LPARAM(1)));
+            if multiline {
+                assert_ne!(GetWindowLongW(field, GWL_STYLE) & ES_WANTRETURN, 0);
+                let end = q.value.encode_utf16().count() as usize;
+                SendMessageW(field, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+                for unit in "\r新行".encode_utf16() {
+                    SendMessageW(field, WM_CHAR, Some(WPARAM(unit as usize)), Some(LPARAM(1)));
+                }
+            } else {
+                assert_eq!(SendMessageW(field, CB_SETCURSEL, Some(WPARAM(1)), None).0,1);
             }
             let button = GetDlgItem(Some(hwnd), id).unwrap();
             SendMessageW(button, BM_CLICK, None, None);
@@ -420,6 +427,7 @@ fn ask_field(q: &Question, multiline: bool) -> Option<String> {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(field));
+        if memory && !q.choices.is_empty() { SendMessageW(field, CB_SHOWDROPDOWN, Some(WPARAM(1)), None); }
         let mut msg = MSG::default();
         while ANSWER.with(|a| a.borrow().is_none()) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if multiline && msg.hwnd == field && msg.message == WM_CHAR && msg.wParam.0 == 1 {
@@ -440,6 +448,18 @@ fn ask_field(q: &Question, multiline: bool) -> Option<String> {
         let _ = DeleteObject(f.into());
         ANSWER.with(|a| a.borrow_mut().take()).flatten()
     }
+}
+
+#[test]
+fn hidden_memory_dialog_selects_and_edits_without_touching_profile() {
+    let mut q=Question{heading:"记忆 · 总结模型".into(),value:"跟随后台".into(),note:"合成测试".into(),
+        secret:false,choices:vec!["跟随后台".into(),"本地规则".into()]};
+    TEST_BUTTON.set(Some(IDOK_));
+    assert_eq!(ask_field(&q,false).as_deref(),Some("本地规则"));
+    q.choices.clear();
+    q.value="# 合成提示词".into();
+    TEST_BUTTON.set(Some(IDOK_));
+    assert_eq!(ask_field(&q,true).as_deref(),Some("# 合成提示词\r\n新行"));
 }
 
 #[test]

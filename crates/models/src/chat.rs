@@ -387,6 +387,7 @@ pub type Sure = Arc<dyn Fn(&[Value], &str) -> bool + Send + Sync>;
 /// A request as ask was given it: the instructions and items its messages are made of, and its functions as chat
 /// tools.
 struct Request<'a> {
+    max_tokens: Option<u64>,
     instructions: &'a str,
     items: &'a [Value],
     tools: Vec<Lent<'a>>,
@@ -482,7 +483,7 @@ impl ChatClient {
     /// thinking cap (think_cap): that is cut off there and asked for again without thinking (once).
     pub fn ask(&self, instructions: &str, items: &[Value], tools: &[Value], effort: &str, stop: Option<&Stop>,
                grew: Option<Grew>) -> Result<Reply, Error> {
-        let request = Request { instructions, items, tools: chat_tools(tools) };
+        let request = Request { instructions, items, tools: chat_tools(tools), max_tokens: None };
         let cap = if self.switch && !is_off_or_least(effort) { self.think_cap.max(0) } else { 0 };
         self.once(&request, effort, cap, None, stop, grew)
     }
@@ -500,7 +501,7 @@ impl ChatClient {
         }
         let free = self.ledger.is_none();
         let paid = counted(self.ledger.as_ref(), &self.model, |call| {
-            let ex = self.exchange(&messages, &request.tools, effort, cap, grew,
+            let ex = self.exchange(&messages, &request.tools, effort, cap, request.max_tokens, grew,
                                    if free { stop } else { None })?;
             let mut metrics = RequestMetrics {
                 request_bytes: ex.request_bytes,
@@ -603,7 +604,7 @@ impl ChatClient {
     /// whole, then even under a cap. An API that switches thinking (`switch`) is told to think but for the least
     /// effort, and asked for none then. Under a `cap` (0: none) the reply comes in pieces, and one whose thinking
     /// reaches the cap is cut off there (taken).
-    fn exchange(&self, messages: &[Lent], tools: &[Lent], effort: &str, cap: i64, grew: Option<Grew>,
+    fn exchange(&self, messages: &[Lent], tools: &[Lent], effort: &str, cap: i64, max_tokens: Option<u64>, grew: Option<Grew>,
                 stop: Option<&Stop>) -> Result<ExchangeResult, Error> {
         let url = self.endpoint("/chat/completions");
         let thinks = self.switch.then_some(!is_off_or_least(effort));
@@ -637,7 +638,12 @@ impl ChatClient {
             };
             let t0 = Instant::now();
             let streams = (self.streams() || cap > 0) && !lock(&self.without).contains("stream");
-            let body = request_body(&self.model, messages, tools, thinks, asked_effort.as_deref(), streams);
+            let mut body = request_body(&self.model, messages, tools, thinks, asked_effort.as_deref(), streams);
+            if let Some(limit) = max_tokens {
+                // request_body always serializes a non-empty JSON object.
+                body.pop();
+                body.extend_from_slice(format!(",\"max_tokens\":{limit}}}").as_bytes());
+            }
             attempts += 1;
             total_request_bytes += body.len();
             let got = if streams {
@@ -733,6 +739,10 @@ impl Client for ChatClient {
 
     fn send(&self, asked: &Asked, stop: Option<&Stop>, grew: Option<Grew>) -> Result<Reply, Error> {
         let (instructions, items, tools, effort) = items_asked(asked);
+        if let Some(max_tokens) = asked.get("max_tokens").and_then(Value::as_u64) {
+            let request = Request { instructions, items, tools: chat_tools(tools), max_tokens: Some(max_tokens) };
+            return self.once(&request, effort, 0, None, stop, grew);
+        }
         self.ask(instructions, items, tools, effort, stop, grew)
     }
 

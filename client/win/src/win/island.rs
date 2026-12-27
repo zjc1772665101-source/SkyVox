@@ -2466,7 +2466,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                         if matches!(
                             hub_hit,
                             HubHit::QuickInput
-                                | HubHit::EditInstructions
+                                | HubHit::Memory | HubHit::EditInstructions
                                 | HubHit::Hotkey(_)
                                 | HubHit::HotkeyAlt(_)
                                 | HubHit::AsrBackend(crate::settings::AsrBackend::CustomApi)

@@ -699,6 +699,7 @@ fn island_snapshot(now: f64, hub_open: bool) -> island::IslandSnapshot {
             &providers.0, providers.1.clone(), connected, always, listening, mouse_guard, hotkeys, panel::shown(),
         );
         snap.asr_backend = asr_backend;
+        snap.memory_status = super::ask::personal::summary();
         snap.custom_stt_url = custom_stt_url;
         snap.custom_stt_model = custom_stt_model;
         snap.custom_stt_key = custom_stt_key;
@@ -1416,6 +1417,7 @@ fn handle_hub_action(action: HubAction) {
     let u = ui();
     match action {
         HubAction::Close | HubAction::Navigate(_) | HubAction::ResetPosition => {}
+        HubAction::Memory => super::ask::personal::open(),
         HubAction::EditInstructions => super::ask::edit_instructions(),
         HubAction::SetAsrBackend(backend) => {
             set_asr_backend(backend);

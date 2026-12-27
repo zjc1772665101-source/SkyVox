@@ -612,7 +612,7 @@ impl CuaSessionClient {
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "skyvox", "version": "1.0.2-beta" }
+                "clientInfo": { "name": "skyvox", "version": env!("CARGO_PKG_VERSION") }
             }
         });
         let resp = match pipe.exchange(&init_req, Some(init_id), init_deadline, cancel_at_start) {
